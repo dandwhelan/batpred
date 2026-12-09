@@ -23,6 +23,14 @@ from datetime import datetime, timedelta, timezone
 
 TIME_FORMAT_DB = "%Y-%m-%dT%H:%M:%S.%f"
 
+
+def db_utc(when):
+    """Return when as naive UTC, the form states are stored in. A naive value is taken to be UTC already."""
+    if when.tzinfo is not None:
+        return when.astimezone(timezone.utc).replace(tzinfo=None)
+    return when
+
+
 # Number of times to retry opening/pruning the database before treating it as corrupt
 DB_OPEN_RETRIES = 3
 # Seconds to wait between open retries
@@ -227,7 +235,9 @@ class DatabaseEngine:
         # Delete old data from states table. The cut-off must be formatted the same way
         # as the stored values - binding a datetime gives SQLite a space separator
         # ("2026-07-13 07:00:00") which does not sort against the stored "T" form.
-        cutoff = (self.base.now_utc_real - timedelta(days=self.db_days)).strftime(TIME_FORMAT_DB)
+        # now_utc_real is local-time aware while rows are naive UTC, so convert before
+        # formatting - otherwise BST prunes an hour early (and UTC-8 eight hours).
+        cutoff = (db_utc(self.base.now_utc_real) - timedelta(days=self.db_days)).strftime(TIME_FORMAT_DB)
         self.db_cursor.execute(
             "DELETE FROM states WHERE datetime < ? AND keep != ?",
             (
@@ -239,7 +249,7 @@ class DatabaseEngine:
 
         # Daily-keep rows are exempt from the prune above, so they grow without limit
         # unless they get a (much longer) retention of their own
-        cutoff_daily = (self.base.now_utc_real - timedelta(days=self.db_days_daily)).strftime(TIME_FORMAT_DB)
+        cutoff_daily = (db_utc(self.base.now_utc_real) - timedelta(days=self.db_days_daily)).strftime(TIME_FORMAT_DB)
         self.db_cursor.execute(
             "DELETE FROM states WHERE datetime < ? AND keep = ?",
             (
@@ -485,9 +495,9 @@ class DatabaseEngine:
         UTC, so it is converted to UTC before it is compared.
         """
         if from_time is not None:
-            start = from_time.astimezone(timezone.utc) if from_time.tzinfo else from_time
+            start = db_utc(from_time)
         else:
-            start = now - timedelta(days=days)
+            start = db_utc(now) - timedelta(days=days)
 
         entity_index = self._get_entity_index_db(sensor)
         if not entity_index:

@@ -3097,8 +3097,13 @@ class Plan:
                 # charge_limit_best/export_window_best, so between recomputes it re-derives
                 # the same plan and lands on the same numbers. Recompute it with the plan it
                 # describes, and on the first pass after a restart when there is none yet.
-                if recompute or not getattr(self, "marginal_costs_matrix", None):
+                # Its windows and labels are anchored to now, though, so it is also redone when
+                # now moves into a new 30-minute rate slot: otherwise the marginal_rate_now_*
+                # sensors keep describing the old slot until the next plan recompute.
+                marginal_slot = self.minutes_now // 30
+                if recompute or not getattr(self, "marginal_costs_matrix", None) or getattr(self, "marginal_costs_slot", None) != marginal_slot:
                     self.calculate_marginal_costs()
+                    self.marginal_costs_slot = marginal_slot
                 else:
                     # Matrix still valid, but re-publish so the live cells on the sensor
                     # (grid_import_now/grid_export_now, read from minutes_now) stay current

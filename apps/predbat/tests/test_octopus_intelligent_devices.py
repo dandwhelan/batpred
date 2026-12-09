@@ -2077,6 +2077,11 @@ def test_lone_device_wired_to_the_plugged_in_car(my_predbat):
         if len(my_predbat.args.get("octopus_ready_time", [])) != 2 or len(my_predbat.args.get("octopus_charge_limit", [])) != 2:
             print(f"ERROR: expected ready time and charge limit wired to car 1 too, got {my_predbat.args.get('octopus_ready_time')} {my_predbat.args.get('octopus_charge_limit')}")
             failed += 1
+        # Smart Control is read per car, so it has to sit on car 1 with the dispatches or switching it off does nothing
+        smart_control = my_predbat.args.get("octopus_intelligent_smart_control") or []
+        if len(smart_control) != 2 or smart_control[0] != "" or not smart_control[1]:
+            print(f"ERROR: expected the Smart Control switch wired to car 1 too, got {smart_control}")
+            failed += 1
 
         # Both plugged in says nothing about which is on the charger: held on car 1
         plugged.update({0: True, 1: True})

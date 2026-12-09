@@ -298,6 +298,8 @@ def _test_mixed_timestamps(my_predbat):
     entries = [
         {"price": 99.0, "start": "not-a-timestamp", "end": "also-not"},
         {"price": 98.0, "start": None, "end": None},
+        # No UTC offset against an aware midnight: used to raise out of the TypeError fallback
+        {"price": 97.0, "start": midnight.strftime("%Y-%m-%dT05:00:00"), "end": midnight.strftime("%Y-%m-%dT05:15:00")},
         _entry(0, 15, 3.0, midnight),
     ]
     my_predbat.ha_interface.dummy_items["sensor.stromligning_mixed"] = {"state": "1.0", "unit_of_measurement": "EUR/kWh", "prices_today": entries}

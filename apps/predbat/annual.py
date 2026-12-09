@@ -2667,7 +2667,18 @@ class AnnualPredictor:
         # it. Reported alongside the extra COST because the two are very different numbers
         # for a household with a battery, and quoting only the cost invites the reader to
         # divide it by an assumed rate and get the wrong consumption.
-        heat_pump_kwh = round(totals["heat_kwh"] / self.heat_model.realised_scop(), 3) if self.heat_model.realised_scop() > 0 else 0.0
+        # Space heating and hot water are divided by their own efficiencies: the cylinder runs
+        # at a hotter flow and so a lower COP, and using the space SCOP for both understated it.
+        space_scop = self.heat_model.realised_scop()
+        water_spf = self.heat_model.summary().get("water_spf") or 0.0
+        heat_pump_kwh = 0.0
+        if space_scop > 0:
+            heat_pump_kwh += totals["space_heat_kwh"] / space_scop
+        if water_spf > 0:
+            heat_pump_kwh += totals["water_heat_kwh"] / water_spf
+        elif space_scop > 0:
+            heat_pump_kwh += totals["water_heat_kwh"] / space_scop
+        heat_pump_kwh = round(heat_pump_kwh, 3)
 
         result = {
             "available": True,

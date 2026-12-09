@@ -515,7 +515,8 @@ def _test_db_manager_entities_and_history(my_predbat=None):
             assert stale_data[0]["state"] == "18.0", f"Injected state wrong: {stale_data[0]}"
             injected_ts = stale_data[0].get("last_updated", "").rstrip("Z")
             expected_start = now - timedelta(days=7)
-            assert datetime.strptime(injected_ts, TIME_FORMAT_DB) == expected_start.replace(tzinfo=None), f"Injected timestamp {injected_ts} not clamped to window start {expected_start}"
+            # Stamps come back as UTC ("Z"), and now is GMT+2 here, so the window start must be in UTC too
+            assert datetime.strptime(injected_ts, TIME_FORMAT_DB) == expected_start.astimezone(timezone.utc).replace(tzinfo=None), f"Injected timestamp {injected_ts} not clamped to window start {expected_start}"
             print("✓ Stale entity state injected at window start")
 
             # Test 7: an incremental refresh (from_time) - what HAHistory does for every tracked entity every two
@@ -1057,6 +1058,17 @@ def _test_db_engine_retention(my_predbat=None):
         assert _count_states(db_path, "D") == 2, f"Expected 2 daily rows to survive, got {_count_states(db_path, 'D')}"
         assert _count_states(db_path, "I") == 0, "Old intra-hour row should still be pruned"
         print("✓ Daily rows survive db_days but are pruned at db_days_daily")
+        engine._close()
+
+        # now_utc_real is local-time aware in Predbat. Rows are naive UTC, so the cut-off
+        # must be converted first: in GMT+2 a row 13.95 days old (inside db_days) was
+        # pruned because the local wall clock reads two hours ahead of UTC.
+        os.remove(db_path)
+        _seed_states(db_path, [(13.95, "I"), (14.05, "I")], now)
+        mock_base.now_utc_real = now.astimezone(mock_base.local_tz)
+        engine = DatabaseEngine(mock_base, 14, db_days_daily=365)
+        assert _count_states(db_path, "I") == 1, f"Expected only the 14.05 day row pruned with a local-time clock, got {_count_states(db_path, 'I')} rows left"
+        print("✓ Prune cut-off is taken in UTC when the clock is local-time aware")
         engine._close()
     finally:
         shutil.rmtree(mock_base.config_root)

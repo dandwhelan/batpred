@@ -224,6 +224,14 @@ def resolve_heat(raw):
         "remove_gas_supply": _as_bool(raw.get("remove_gas_supply", True)),
     }
 
+    # A heat pump cannot charge a cylinder to a temperature its flow never reaches. Caught
+    # here, before either mode returns, rather than left to produce a quietly optimistic COP against a target the
+    # system could not actually hit.
+    if settings["water_flow_temp_c"] <= settings["hot_water_target_c"]:
+        raise AnnualHeatError(
+            "annual.heat.water_flow_temp_c ({}) must be above hot_water_target_c ({}): the heat pump cannot charge the cylinder to a temperature hotter than the water it sends it".format(settings["water_flow_temp_c"], settings["hot_water_target_c"])
+        )
+
     if settings["existing_heat_pump"]:
         # An existing owner has a measured electricity figure and no gas bill to quote, so
         # the gas side is DERIVED from the heat the pump delivers rather than the other way
@@ -237,14 +245,6 @@ def resolve_heat(raw):
 
     if settings["water_gas_kwh"] > settings["annual_gas_kwh"]:
         raise AnnualHeatError("annual.heat.water_gas_kwh ({}) cannot exceed annual_gas_kwh ({}): hot water and cooking are part of the gas total, not on top of it".format(settings["water_gas_kwh"], settings["annual_gas_kwh"]))
-
-    # A heat pump cannot charge a cylinder to a temperature its flow never reaches. Caught
-    # here rather than left to produce a quietly optimistic COP against a target the
-    # system could not actually hit.
-    if settings["water_flow_temp_c"] <= settings["hot_water_target_c"]:
-        raise AnnualHeatError(
-            "annual.heat.water_flow_temp_c ({}) must be above hot_water_target_c ({}): the heat pump cannot charge the cylinder to a temperature hotter than the water it sends it".format(settings["water_flow_temp_c"], settings["hot_water_target_c"])
-        )
 
     # Delivered heat, not gas burned. Everything downstream works in heat. Space heating
     # and hot water use their OWN efficiency, so the gas side's cylinder standing loss is

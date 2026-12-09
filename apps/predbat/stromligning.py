@@ -107,8 +107,14 @@ class Stromligning:
                 end_minute = int((end_time - midnight_utc).total_seconds() / 60)
             except TypeError:
                 # If midnight_utc is naive, drop tzinfo from start_time for subtraction
-                start_minute = int((start_time.replace(tzinfo=None) - midnight_utc).total_seconds() / 60)
-                end_minute = int((end_time.replace(tzinfo=None) - midnight_utc).total_seconds() / 60)
+                try:
+                    start_minute = int((start_time.replace(tzinfo=None) - midnight_utc).total_seconds() / 60)
+                    end_minute = int((end_time.replace(tzinfo=None) - midnight_utc).total_seconds() / 60)
+                except TypeError:
+                    # An entry without a UTC offset against an aware midnight (or a mix of the
+                    # two) cannot be placed safely; skip it rather than lose the whole feed
+                    self.log(f"Warn: Strømligning entry has no usable timezone, skipping it: start='{start_time_str}', end='{end_time_str}'")
+                    continue
 
             # Some feeds express 23:00-00:00 with end on the same date; treat as next day.
             if end_minute <= start_minute:

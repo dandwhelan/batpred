@@ -3069,6 +3069,10 @@ def test_web_annual_predheat_prefill(my_predbat):
             print("  ERROR: the prefilled SCOP should reach the config, got {}".format(config.get("heat")))
             failed = True
 
+        if not (config.get("heat") or {}).get("existing_heat_pump"):
+            print("  ERROR: a Predheat in pump mode should prefill 'I already have a heat pump', got {}".format(config.get("heat")))
+            failed = True
+
         print("Test: the comparison is NOT switched on by the prefill")
         if config["heat"].get("enable"):
             print("  ERROR: prefilling must not enable the heat pump comparison - it doubles the run time")
