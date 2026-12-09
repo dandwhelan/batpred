@@ -294,9 +294,14 @@ def test_chart_names_match_the_tabs_offered(my_predbat):
 
     source = open("../apps/predbat/web.py").read()
     tabs = set(re.findall(r"\./charts\?chart=(\w+)", source))
-    branches = set(re.findall(r'chart == "(\w+)"', source))
+    # PredHeat's pages are linked in a loop over PREDHEAT_CHARTS and drawn by html_charts itself, not get_chart
+    tabs.discard("predheat_chart")
+    # Only get_chart's own branches: the modern interface's chart_data API has its own lower-case names
+    start = source.index("    def get_chart(self, chart):")
+    end = source.index("\n    def ", start + 1)
+    branches = set(re.findall(r'chart == "(\w+)"', source[start:end]))
     # A page reached under more than one name is matched with chart in ("New", "Old")
-    for names in re.findall(r"chart in \(([^)]*)\):", source):
+    for names in re.findall(r"chart in \(([^)]*)\):", source[start:end]):
         branches |= set(re.findall(r'"(\w+)"', names))
 
     missing_branch = sorted(tabs - branches)

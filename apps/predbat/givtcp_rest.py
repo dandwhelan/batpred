@@ -33,11 +33,18 @@ executor thread.
 """
 
 import asyncio
+from datetime import datetime
 
 from http_sync import async_http_request
 
 from const import INVERTER_MAX_RETRY_REST, INVERTER_REST_TIMEOUT
 from utils import dp2, dp3, dp4, time_string_to_stamp
+
+# Usable capacity of one GivEnergy All-in-One, in kWh. GivTCP uses this figure itself for the AIOs
+# behind a Gateway (13.5 x parallel_aio_num), but for a directly connected AIO it reports the gross
+# figure its register library computes: HR55 Ah x the pack's nominal voltage (307 V in GivTCP 3.6+,
+# 317 V in 3.0-3.2), about 15.9-16.8 kWh.
+GIVTCP_AIO_USABLE_KWH = 13.5
 
 
 class InverterRestState:
@@ -415,6 +422,41 @@ class GivTCPRest:
             return None
         return min(dp4(full / design), 1.0)
 
+    def device_type_code(self):
+        """The inverter's device type code (HR0) as a lower-case hex string such as "2003" or "8001", or "" if absent."""
+        rest_data = self.inverter.rest_data
+        if not rest_data:
+            return ""
+        return str(rest_data.get("raw", {}).get("invertor", {}).get("device_type_code", "") or "").strip().lower()
+
+    def is_all_in_one(self):
+        """
+        Whether this endpoint is a directly connected GivEnergy All-in-One.
+
+        Read from the device type code rather than Invertor_Type, whose wording changes between GivTCP
+        versions ("Gen 1 All in One" in 2.x, "Na All_in_one" in 3.0-3.2, "All_in_one" in 3.6+). Every
+        version publishes raw.invertor.device_type_code, and the All-in-One is the 80xx family in all
+        of them: 81xx is the HV Gen 3 hybrid, 82xx the All-in-One hybrid and 83xx the Gen 4 hybrid,
+        each with batteries of its own size. A Gateway (70xx) fronting AIOs already reports usable
+        capacity.
+        """
+        return self.device_type_code().startswith("80")
+
+    def model_depth_of_discharge(self):
+        """
+        The depth of discharge implied by the model, or None where the model gives none.
+
+        Only a directly connected All-in-One has one: GivTCP reports its gross capacity, so the usable
+        fraction is 13.5 kWh over the reported figure (about 0.80 at 16.8 kWh, 0.85 at 15.9 kWh). None
+        when the reported capacity is missing or already at or below the usable figure.
+        """
+        if not self.is_all_in_one():
+            return None
+        capacity = self.battery_capacity_kwh()
+        if not capacity or capacity <= GIVTCP_AIO_USABLE_KWH:
+            return None
+        return dp4(GIVTCP_AIO_USABLE_KWH / capacity)
+
     def inverter_type(self):
         """
         GivTCP's readable inverter type (e.g. "Gen 1 Hybrid", "Gen2 Hybrid"), or "" if absent.
@@ -423,6 +465,58 @@ class GivTCPRest:
         only model identification v3 gives in words - raw.invertor.model is a numeric code there.
         """
         return str(self.inverter_details().get("Invertor_Type", "") or "")
+
+    def last_updated(self):
+        """When GivTCP last read the device (Stats.Last_Updated_Time) as an aware datetime, or None when absent or unparsable."""
+        rest_data = self.inverter.rest_data
+        if not rest_data:
+            return None
+        value = (rest_data.get("Stats") or {}).get("Last_Updated_Time")
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else None
+
+    def is_gateway(self):
+        """Whether this endpoint is a GivEnergy Gateway: its Invertor_Type (from the detail block) is Gateway."""
+        return self.inverter_type().strip().lower() == "gateway"
+
+    def gateway_aio_count(self):
+        """
+        How many AIOs a Gateway endpoint says it fronts (Parallel_Total_AIO_Number), or None when it is not a Gateway or does not say.
+
+        GivTCP's processGatewayInfo() always writes this in the Gateway's detail block, whereas an AIO's own section under
+        Inverters only appears once that AIO has charged that day, so the count is read here and not from those sections.
+        """
+        if not self.is_gateway():
+            return None
+        try:
+            count = int(self.inverter_details().get("Parallel_Total_AIO_Number"))
+        except (TypeError, ValueError):
+            return None
+        return count if count >= 0 else None
+
+    def gateway_aio_serials(self):
+        """
+        The serials of the AIOs behind a GivEnergy Gateway endpoint that GivTCP lists, in AIO order; [] for any other device or before the first read.
+
+        GivTCP lists an AIO under Inverters.AIO_<n>.AIO_<n>_Serial_Number (its processGatewayInfo()) only once that AIO has
+        charged that day, so this can be shorter than gateway_aio_count(), or empty.
+        """
+        rest_data = self.inverter.rest_data
+        if not rest_data or not self.is_gateway():
+            return []
+        aios = rest_data.get("Inverters") if isinstance(rest_data.get("Inverters"), dict) else {}
+        serials = []
+        for key in sorted((key for key in aios if str(key).startswith("AIO_")), key=lambda key: int(key[4:]) if key[4:].isdigit() else 0):
+            entry = aios[key] if isinstance(aios[key], dict) else {}
+            serial = entry.get("{}_Serial_Number".format(key))
+            if isinstance(serial, str) and serial.strip():
+                serials.append(serial.strip())
+        return serials
 
     def max_inverter_rate(self):
         """Maximum inverter throughput in W, or None if GivTCP does not report one."""
@@ -837,32 +931,6 @@ class GivTCPRest:
         self.base.record_status("Warn: Inverter {} REST failed to setChargeSlot1".format(inverter.id), had_errors=True)
         return False
 
-    def write_acknowledged(self, response):
-        """
-        Did GivTCP report the write itself as successful?
-
-        On some inverters the whole discharge_target_soc_1..10 block is absent from GivTCP's
-        read map and stays at 0 whatever is written, so the readback can never confirm a
-        write that did in fact land - GivTCP logs "was a success" and the inverter honours it.
-        The POST response is the only confirmation available on that hardware.
-        """
-        if response is None or getattr(response, "status_code", None) != 200:
-            return False
-        decode = getattr(response, "json", None)
-        if not callable(decode):
-            return False
-        try:
-            body = decode()
-        except ValueError:
-            return False
-        if not isinstance(body, dict):
-            return False
-        result = str(body.get("result", "")).lower()
-        # "was not a success" and "failed" both contain a word we would otherwise match on
-        if "fail" in result or "error" in result or "not a success" in result:
-            return False
-        return "success" in result
-
     def read_discharge_target(self):
         """
         Read GivTCP's currently applied discharge target percent, or None if it can't be read.
@@ -905,14 +973,6 @@ class GivTCPRest:
 
         inverter = self.inverter
         target = int(target)
-        # Some inverters accept the write but never read the register back (it stays at 0), so
-        # retrying it every cycle just floods the log and holds predbat.status in a warning state.
-        # Report it once, then leave that target alone until a different one is asked for.
-        if not hasattr(self.base, "rest_discharge_target_unwritable"):
-            self.base.rest_discharge_target_unwritable = {}
-        if self.base.rest_discharge_target_unwritable.get(inverter.id) == target:
-            self.base.log("GivTCP: Inverter {} export target register does not read back {}, leaving it alone".format(inverter.id, target))
-            return False
         url = inverter.rest_api + "/setDischargeTarget"
         data = {"dischargeToPercent": target, "slot": 1}
         result = None
@@ -934,17 +994,12 @@ class GivTCPRest:
             result = to_int(inverter.rest_data.get("Control", {}).get("Discharge_Target_SOC_1", None))
             if result != target:
                 result = to_int(inverter.rest_data.get("raw", {}).get("invertor", {}).get("discharge_target_soc_1", None))
-            # On some inverters neither source ever carries this register - it is absent from
-            # GivTCP's read map and stays at 0 whatever is written - so no readback can confirm a
-            # write that did in fact land. There the POST response is the only confirmation there is.
-            if result == target or self.write_acknowledged(r):
+            if result == target:
                 inverter.count_register_writes += 1
-                self.base.rest_discharge_target_unwritable.pop(inverter.id, None)
                 self.base.log("GivTCP: Inverter {} Set export target slot 1 {} via REST successful after retry {}".format(inverter.id, data, retry))
                 return True
             await self.sleep(2)
 
-        self.base.rest_discharge_target_unwritable[inverter.id] = target
         self.base.log("Warn: GivTCP: Inverter {} Set export target slot 1 {} via REST failed got {}".format(inverter.id, data, result))
         self.base.record_status("Warn: Inverter {} REST failed to setExportTarget got {}".format(inverter.id, result), had_errors=True)
         return False

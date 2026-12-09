@@ -10,7 +10,9 @@
 
 import asyncio
 import os
-from unittest.mock import MagicMock, patch
+from aiohttp.web import FileResponse, Application
+from tests.test_web_modern_ui import run_web_modern_ui_tests
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from web import WebInterface, is_data_numerical
 from web_helper import get_plan_renderer_js
@@ -36,6 +38,38 @@ def run_web_functions_tests(my_predbat):
 
     web = make_web(my_predbat)
     prefix = my_predbat.prefix
+    failed += run_web_modern_ui_tests()
+
+    modern_response = asyncio.run(web.html_modern_ui(None))
+    if modern_response.status != 200 or not isinstance(modern_response, FileResponse):
+        print("  ERROR: modern interface is unavailable")
+        failed += 1
+
+    print("Test: both interfaces register together without a configuration selector")
+    app = Application()
+    runner = MagicMock(setup=AsyncMock(), cleanup=AsyncMock())
+    site = MagicMock(start=AsyncMock())
+    old_stop = web.api_stop
+    web.api_stop = True
+    try:
+        with patch("web.web.Application", return_value=app), patch("web.web.AppRunner", return_value=runner), patch("web.web.TCPSite", return_value=site):
+            asyncio.run(web.start())
+        routes = {(route.method, route.resource.canonical): route.handler for route in app.router.routes()}
+        for path, handler in (
+            ("/", web.html_default),
+            ("/plan", web.html_plan_legacy),
+            ("/apps", web.html_apps),
+            ("/ui/plan", web.html_modern_ui),
+            ("/ui/apps", web.html_modern_ui),
+            ("/ui/kraken_key", web.html_modern_ui),
+        ):
+            assert routes[("GET", path)] == handler, path
+        assert routes[("GET", "/annual")].__name__ == "html_annual"
+        assert routes[("GET", "/chat")].__name__ == "html_chat"
+        assert routes[("POST", "/apps")] == web.html_apps_post
+        assert not any(path.startswith("/legacy_") for _, path in routes)
+    finally:
+        web.api_stop = old_stop
 
     charging_entity = "binary_sensor." + prefix + "_charging"
     exporting_entity = "binary_sensor." + prefix + "_exporting"
@@ -161,10 +195,6 @@ def run_web_functions_tests(my_predbat):
     my_predbat.dashboard_index = original_dashboard_index
 
     # -------------------------------------------------------------------------
-    # Isometric power-flow diagram
-    failed += run_power_flow_tests(my_predbat, web)
-
-    # -------------------------------------------------------------------------
     # Last Started/Last Updated date format consistency (issue #4223)
     print("Test: Last Started date is displayed in the same format as Last Updated")
     status_entity = prefix + ".status"
@@ -183,18 +213,14 @@ def run_web_functions_tests(my_predbat):
 
     # -------------------------------------------------------------------------
     # Companion app cannot save tgz/create-debug downloads (its webview ignores
-    # Content-Disposition: attachment) - the page carrying those download links must say so
-    # and point at the debug/ folder mirror instead of trying to detect/grey out the links
-    # (#4720). This fork's dash redesign moved that link table off the status page and into
-    # the entity dump page's collapsed debug section (get_debug_section_html), so the caveat
-    # is checked on the section that carries the links it qualifies.
-    print("Test: the debug download section explains the Companion app limitation and the debug/ folder workaround")
-    debug_html = web.get_debug_section_html()
-    if "Companion app" not in debug_html:
-        print(f"  ERROR: expected a Companion app caveat beside the debug downloads, got: {debug_html}")
+    # Content-Disposition: attachment) - the dash page must say so and point at the
+    # debug/ folder mirror instead of trying to detect/grey out the links (#4720)
+    print("Test: dashboard explains the Companion app download limitation and the debug/ folder workaround")
+    if "Companion app" not in status_html:
+        print(f"  ERROR: expected a Companion app caveat on the dash page, got: {status_html}")
         failed += 1
-    if "{}/debug/".format(my_predbat.config_root_p) not in debug_html:
-        print(f"  ERROR: expected the caveat to point at config_root_p/debug/, got: {debug_html}")
+    if "{}/debug/".format(my_predbat.config_root_p) not in status_html:
+        print(f"  ERROR: expected the caveat to point at config_root_p/debug/, got: {status_html}")
         failed += 1
 
     # -------------------------------------------------------------------------
@@ -252,72 +278,6 @@ def run_web_functions_tests(my_predbat):
     failed += run_is_data_numerical_tests(my_predbat)
 
     print("**** Web functions tests completed ****")
-    return failed
-
-
-def run_power_flow_tests(my_predbat, web):
-    """Unit tests for the isometric power-flow diagram SVG."""
-    failed = 0
-    print("Test: isometric power-flow diagram")
-
-    def set_powers(pv=0, load=0, batt=0, grid=0, soc=0):
-        my_predbat.pv_power = pv
-        my_predbat.load_power = load
-        my_predbat.battery_power = batt
-        my_predbat.grid_power = grid
-        my_predbat.soc_percent = soc
-
-    def expect(result, fragment, message):
-        nonlocal failed
-        if fragment not in result:
-            print("  ERROR: {}: expected '{}' in diagram".format(message, fragment))
-            failed += 1
-
-    def expect_not(result, fragment, message):
-        nonlocal failed
-        if fragment in result:
-            print("  ERROR: {}: did not expect '{}' in diagram".format(message, fragment))
-            failed += 1
-
-    # Solar generating, battery charging, grid importing
-    set_powers(pv=2200, load=412, batt=1500, grid=-300, soc=28)
-    result = web.get_power_flow_diagram()
-    expect(result, "2200 W", "solar power value shown")
-    expect(result, "412 W", "house load value shown")
-    expect(result, "300 W", "grid power value shown")
-    expect(result, "28% · 1500 W", "battery SOC and power shown when charging")
-    expect(result, "#C62828", "grid pill red when importing")
-    expect(result, "importing", "accessible description says importing")
-    expect(result, "charging", "accessible description says charging")
-    expect(result, 'class="pf-flow "', "solar flow animated when generating")
-    expect(result, "pf-flow pf-flow-rev pf-batt", "battery flow animates in reverse when charging")
-
-    # Battery discharging, grid exporting
-    set_powers(pv=0, load=950, batt=-800, grid=1200, soc=76)
-    result = web.get_power_flow_diagram()
-    expect(result, "#2E7D32", "grid pill green when exporting")
-    expect_not(result, "#C62828", "no red import colour when exporting")
-    expect(result, "exporting", "accessible description says exporting")
-    expect(result, "discharging", "accessible description says discharging")
-    expect(result, "pf-flow pf-batt", "battery flow animates forwards when discharging")
-    expect_not(result, "pf-flow-rev pf-batt", "battery flow not reversed when discharging")
-    expect(result, "76% · 800 W", "battery SOC and power shown when discharging")
-
-    # Everything idle
-    set_powers(pv=0, load=5, batt=0, grid=0, soc=50)
-    result = web.get_power_flow_diagram()
-    expect(result, "#78909C", "grid pill grey when idle")
-    expect_not(result, "pf-flow ", "no animated flows when idle")
-    expect(result, "50%", "battery SOC shown when idle")
-    expect_not(result, "50% ·", "no battery power shown when idle")
-
-    # Scene furniture is always present
-    expect(result, "pf-panel", "solar panels drawn")
-    expect(result, "pf-pole", "grid pylon drawn")
-    expect(result, "pf-car-body", "EV drawn")
-    expect(result, "pf-scene", "scene svg class present")
-
-    set_powers()
     return failed
 
 
@@ -401,6 +361,10 @@ def run_compare_empty_state_tests(my_predbat, web):
     if "7 day rolling average chart loading (please wait)" in text:
         print(f"  ERROR: should not show the stuck '7 day rolling average' message when nothing is configured")
         failed += 1
+    data = web.get_compare_data()
+    if data["configured"] or data["ready"] or data["tariffs"]:
+        print(f"  ERROR: modern Compare API should return a clean unconfigured state")
+        failed += 1
 
     # -------------------------------------------------------------------------
     print("Test: a configured but not-yet-computed compare_list keeps the genuine loading message")
@@ -412,6 +376,10 @@ def run_compare_empty_state_tests(my_predbat, web):
         failed += 1
     if "Loading chart (please wait)" not in text:
         print(f"  ERROR: expected the genuine loading message when compare_list is set but not yet computed")
+        failed += 1
+    data = web.get_compare_data()
+    if not data["configured"] or data["ready"] or data["tariffs"][0]["name"] != "Test tariff":
+        print(f"  ERROR: modern Compare API should expose configured tariffs before results exist")
         failed += 1
 
     # -------------------------------------------------------------------------

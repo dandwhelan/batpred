@@ -9,356 +9,439 @@
 # pylint: disable=attribute-defined-outside-init
 # fmt on
 
-"""
-Tests for the Strømligning rate provider.
-
-stromligning.py turns a Danish supplier's 15-minute price attributes into the per-minute rate map
-the planner runs on, and is wired into both fetch.py and compare.py - but had no test at all, which
-left it at 9% coverage. It is the same shape as Nordpool and Energidataservice, both of which are
-tested, so this follows the same pattern: publish sensor attributes, read back the minute map.
-"""
-
-from datetime import timedelta, timezone
-
-from energydataservice import Energidataservice
+from datetime import datetime, timedelta, timezone
 from stromligning import Stromligning
 
 
-def _check(name, value, expected):
-    """Compare a value to its expectation, printing a diagnostic and returning 1 on mismatch."""
-    if value != expected:
-        print("ERROR: {}: got {!r}, expected {!r}".format(name, value, expected))
-        return 1
-    return 0
+def _entry(start_minute, end_minute, price, midnight):
+    """One Strømligning 15-minute price interval as the integration exposes it, anchored on the
+    fixture's own local midnight so the test does not depend on the host's date or DST state."""
+    start = midnight + timedelta(minutes=start_minute)
+    end = midnight + timedelta(minutes=end_minute)
+    return {"price": price, "start": start.isoformat(), "end": end.isoformat()}
 
 
-def _check_true(name, value):
-    """Assert a value is truthy, printing a diagnostic and returning 1 when it is not."""
-    if not value:
-        print("ERROR: {}: expected a truthy value, got {!r}".format(name, value))
-        return 1
-    return 0
-
-
-def _quarters(midnight, start_minute, count, first_price=1.0, step=0.5):
-    """Build a run of 15-minute price entries in the shape Strømligning publishes."""
-    entries = []
-    price = first_price
-    for index in range(count):
-        start = midnight + timedelta(minutes=start_minute + index * 15)
-        entries.append({"price": price, "start": start.isoformat(), "end": (start + timedelta(minutes=15)).isoformat()})
-        price += step
-    return entries
-
-
-def _publish(my_predbat, entity_id, unit="øre/kWh", **attributes):
-    """Publish one Strømligning sensor, as a state plus the attributes the reader looks for."""
-    stored = {"state": 0.0}
-    if unit is not None:
-        stored["unit_of_measurement"] = unit
-    stored.update(attributes)
-    my_predbat.ha_interface.dummy_items[entity_id] = stored
-
-
-def test_no_sensors_returns_nothing(my_predbat):
-    """With no sensors configured there is no rate data, and nothing should blow up."""
-    print("*** Running test: no Strømligning sensors returns nothing")
-    failed = 0
-    failed |= _check("no sensors: empty result", my_predbat.fetch_stromligning_rates(None, None), {})
-    return failed
-
-
-def test_todays_prices_become_per_minute_rates(my_predbat):
-    """Each 15-minute price fills its own fifteen minutes of the rate map."""
-    print("*** Running test: today's prices become per-minute rates")
-    failed = 0
-    midnight = my_predbat.midnight_utc
-
-    _publish(my_predbat, "sensor.stromligning_today", prices_today=_quarters(midnight, 0, 4, first_price=1.0, step=1.0))
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-
-    failed |= _check("today: minutes filled", len(rates), 60)
-    failed |= _check("today: first quarter", [rates[minute] for minute in (0, 7, 14)], [1.0, 1.0, 1.0])
-    failed |= _check("today: second quarter", rates[15], 2.0)
-    failed |= _check("today: third quarter", rates[30], 3.0)
-    failed |= _check("today: fourth quarter", rates[59], 4.0)
-    failed |= _check("today: nothing past the last interval", rates.get(60, None), None)
-    return failed
-
-
-def test_prices_attribute_is_a_fallback(my_predbat):
-    """Integrations that publish a plain 'prices' list are read too, for both days."""
-    print("*** Running test: the generic prices attribute is a fallback")
-    failed = 0
-    midnight = my_predbat.midnight_utc
-
-    _publish(my_predbat, "sensor.stromligning_today", prices=_quarters(midnight, 0, 2, first_price=5.0, step=0.0))
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-    failed |= _check("fallback: today read from prices", rates.get(0), 5.0)
-
-    _publish(my_predbat, "sensor.stromligning_tomorrow", prices=_quarters(midnight, 24 * 60, 2, first_price=9.0, step=0.0))
-    rates = my_predbat.fetch_stromligning_rates(None, "sensor.stromligning_tomorrow")
-    failed |= _check("fallback: tomorrow read from prices", rates.get(24 * 60), 9.0)
-    return failed
-
-
-def test_both_days_are_merged(my_predbat):
-    """Today's and tomorrow's sensors are read into one continuous rate map."""
-    print("*** Running test: today and tomorrow are merged")
-    failed = 0
-    midnight = my_predbat.midnight_utc
-
-    _publish(my_predbat, "sensor.stromligning_today", prices_today=_quarters(midnight, 0, 2, first_price=2.0, step=0.0))
-    _publish(my_predbat, "sensor.stromligning_tomorrow", prices_tomorrow=_quarters(midnight, 24 * 60, 2, first_price=7.0, step=0.0))
-
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", "sensor.stromligning_tomorrow")
-    failed |= _check("merged: today's rate", rates.get(0), 2.0)
-    failed |= _check("merged: tomorrow's rate", rates.get(24 * 60), 7.0)
-    return failed
-
-
-def test_kroner_prices_are_scaled_to_ore(my_predbat):
+def test_stromligning(my_predbat):
     """
-    A feed quoting kroner is scaled by 100, because Predbat works in minor units throughout.
-
-    Miss this and every rate is a hundred times too cheap, which would make the planner import
-    around the clock.
+    ======================================================================
+    STRØMLIGNING RATE TEST SUITE
+    ======================================================================
+    Covers the Stromligning mixin: fetch_stromligning_rates() entity-attribute
+    mapping (today/tomorrow, prices fallbacks, unit-driven scaling, overlapping
+    windows resolved to the later start), the 15-minute to per-minute
+    conversion (_minute_data_stromligning_rates: timestamp robustness, same-day
+    wrap, forecast window, naive-midnight fallback) and _parse_iso().
     """
-    print("*** Running test: kroner prices are scaled to øre")
+    print("\n" + "=" * 70)
+    print("STRØMLIGNING RATE TEST SUITE")
+    print("=" * 70)
+
+    sub_tests = [
+        ("rates_today_tomorrow", _test_rates_today_tomorrow, "Today and tomorrow import rates map to per-minute offsets; an overlap resolves to the later start"),
+        ("kr_scaling", _test_kr_scaling, "A kr/ unit scales prices by 100 into the internal ore/cents unit"),
+        ("unit_resolution", _test_unit_resolution, "Unit resolution falls through today -> tomorrow -> empty"),
+        ("prices_fallback", _test_prices_fallback, "A bare 'prices' list feeds the today and tomorrow paths"),
+        ("missing_data_warns", _test_missing_data_warns, "Sensors without price attributes warn and yield no rates"),
+        ("invalid_timestamps", _test_invalid_timestamps, "Unparseable timestamps are dropped with a warning, not raised"),
+        ("mixed_timestamps", _test_mixed_timestamps, "One unparseable start among valid ones is skipped without breaking the sort (fork fix)"),
+        ("naive_midnight", _test_naive_midnight, "A naive midnight_utc subtracts via the tz-stripping fallback"),
+        ("same_day_wrap", _test_same_day_wrap, "An end on the same date as its start is treated as next day"),
+        ("window_bounds", _test_window_bounds, "Minutes outside the forecast window are dropped; adjust_key is accepted"),
+        ("parse_iso", _test_parse_iso, "_parse_iso handles missing, Z-suffixed, offset and naive stamps"),
+        ("debug_log", _test_debug_log, "debug_enable logs the sensors being fetched"),
+    ]
+
+    passed = 0
+    failed = 0
+    for key, test_func, description in sub_tests:
+        print(f"\n[{key}] {description}")
+        print("-" * 70)
+        try:
+            result = test_func(my_predbat)
+            if result:
+                print(f"✗ FAILED: {key}")
+                failed += 1
+            else:
+                print(f"✓ PASSED: {key}")
+                passed += 1
+        except Exception as e:
+            print(f"✗ EXCEPTION in {key}: {e}")
+            import traceback
+
+            traceback.print_exc()
+            failed += 1
+
+    print("\n" + "=" * 70)
+    print(f"RESULTS: {passed} passed, {failed} failed out of {len(sub_tests)} tests")
+    print("=" * 70)
+
+    return failed > 0
+
+
+def _test_rates_today_tomorrow(my_predbat):
+    """The documented shape: one sensor per day, prices_today/prices_tomorrow attributes,
+    intervals mapped onto per-minute offsets from local midnight. The today feed carries an
+    overlapping pair fed later-start-first: only the module's sort by interval start resolves
+    the overlap to the later start's price, so deleting the sort fails this sub-test."""
     failed = 0
     midnight = my_predbat.midnight_utc
-    entries = _quarters(midnight, 0, 1, first_price=1.5, step=0.0)
+    my_predbat.forecast_days = 1
 
-    _publish(my_predbat, "sensor.stromligning_today", unit="kr/kWh", prices_today=entries)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-    failed |= _check("kroner: scaled by 100", rates.get(0), 150.0)
+    # Overlapping windows on purpose: the (0, 30) and (15, 45) pair shares minutes 15-29, and
+    # the reverse feeds it later-start-first. fetch_stromligning_rates() sorts by interval
+    # start before mapping, so the later start wins the overlap; without the sort the earlier
+    # start's price would win minutes 15-29 instead.
+    today_slots = [(0, 30, 1.0), (15, 45, 2.0), (360, 375, 10.5), (855, 870, 42.25), (1425, 1440, 7.0)]
+    tomorrow_slots = [(1440, 1455, 1.5), (1500, 1515, 2.5), (1560, 1575, 3.5)]
+    today_entries = [_entry(start, end, price, midnight) for start, end, price in today_slots]
+    tomorrow_entries = [_entry(start, end, price, midnight) for start, end, price in tomorrow_slots]
+    today_entries.reverse()
 
-    # Case should not matter
-    _publish(my_predbat, "sensor.stromligning_today", unit="KR/kWh", prices_today=entries)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-    failed |= _check("kroner: case-insensitive", rates.get(0), 150.0)
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_import_today"] = {
+        "state": "10.5",
+        "unit_of_measurement": "EUR/kWh",
+        "prices_today": today_entries,
+    }
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_import_tomorrow"] = {
+        "state": "1.5",
+        "unit_of_measurement": "EUR/kWh",
+        "prices_tomorrow": tomorrow_entries,
+    }
 
-    # Already in minor units: left alone
-    _publish(my_predbat, "sensor.stromligning_today", unit="øre/kWh", prices_today=entries)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-    failed |= _check("øre: unscaled", rates.get(0), 1.5)
+    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_import_today", "sensor.stromligning_import_tomorrow", adjust_key="is_intelligent_adjusted")
 
-    # No unit published at all: assume minor units rather than inventing a scale
-    _publish(my_predbat, "sensor.stromligning_today", unit=None, prices_today=entries)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-    failed |= _check("missing unit: unscaled", rates.get(0), 1.5)
+    expected_minutes = set()
+    expected_values = {}
+    # The pinned contract: after the module's sort by start, the later-start entry of an
+    # overlap is processed last and wins its minutes. Built from the start-sorted feed, so a
+    # deleted sort shows up as a value mismatch rather than passing silently.
+    for entry in sorted(today_entries + tomorrow_entries, key=lambda e: entry_start_minute(e, midnight)):
+        start_minute = entry_start_minute(entry, midnight)
+        end_minute = entry_end_minute(entry, midnight)
+        for minute in range(start_minute, end_minute):
+            expected_minutes.add(minute)
+            expected_values[minute] = round(entry["price"], 4)
+
+    if set(rates.keys()) != expected_minutes:
+        print(f"ERROR: minute keys differ: missing {sorted(expected_minutes - set(rates.keys()))}, extra {sorted(set(rates.keys()) - expected_minutes)}")
+        failed = 1
+    wrong = {minute: (rates.get(minute), expected_values[minute]) for minute in expected_values if rates.get(minute) != expected_values[minute]}
+    if wrong:
+        print(f"ERROR: rate values differ (got, expected): {wrong}")
+        failed = 1
+
     return failed
 
 
-def test_out_of_order_entries_are_sorted(my_predbat):
-    """Entries that arrive out of order still land on the right minutes."""
-    print("*** Running test: out-of-order entries are sorted")
+def entry_start_minute(entry, midnight):
+    """The minute offset an entry's start maps to, computed the same way the module does."""
+    start = datetime.fromisoformat(entry["start"].replace("Z", "+00:00"))
+    return int((start - midnight).total_seconds() / 60)
+
+
+def entry_end_minute(entry, midnight):
+    """The minute offset an entry's end maps to, computed the same way the module does."""
+    end = datetime.fromisoformat(entry["end"].replace("Z", "+00:00"))
+    return int((end - midnight).total_seconds() / 60)
+
+
+def _test_kr_scaling(my_predbat):
+    """A kr/ unit_of_measurement means the feed prices in kronur; Predbat's internal rate unit
+    is ore/cents, so the mixin scales by 100. A non-kr unit leaves prices unscaled."""
     failed = 0
     midnight = my_predbat.midnight_utc
-    entries = _quarters(midnight, 0, 3, first_price=1.0, step=1.0)
-    entries.reverse()
+    my_predbat.forecast_days = 1
 
-    _publish(my_predbat, "sensor.stromligning_today", prices_today=entries)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-    failed |= _check("sorted: first quarter", rates.get(0), 1.0)
-    failed |= _check("sorted: last quarter", rates.get(30), 3.0)
+    entries = [_entry(0, 15, 1.5, midnight), _entry(360, 375, 2.0, midnight)]
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_kr"] = {"state": "1.5", "unit_of_measurement": "kr/kWh", "prices_today": entries}
+    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_kr", None)
+    if rates.get(0) != 150.0 or rates.get(360) != 200.0:
+        print(f"ERROR: kr/kWh prices should scale x100: minute 0 = {rates.get(0)}, minute 360 = {rates.get(360)}")
+        failed = 1
+
+    # Same prices with a non-kr unit stay unscaled (the EUR path is covered by the main test).
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_eur"] = {"state": "1.5", "unit_of_measurement": "EUR/kWh", "prices": entries}
+    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_eur", None)
+    if rates.get(0) != 1.5 or rates.get(360) != 2.0:
+        print(f"ERROR: EUR/kWh prices must not scale: minute 0 = {rates.get(0)}, minute 360 = {rates.get(360)}")
+        failed = 1
+
     return failed
 
 
-def test_unparseable_entries_are_skipped(my_predbat):
-    """
-    One malformed entry must not cost the whole feed.
+def _test_unit_resolution(my_predbat):
+    """Line 53's chain: today's unit, else tomorrow's, else empty. Today-only, tomorrow-only
+    and no-entities calls all resolve without raising."""
+    failed = 0
+    midnight = my_predbat.midnight_utc
+    my_predbat.forecast_days = 1
+    entries = [_entry(0, 15, 1.5, midnight)]
 
-    A supplier publishing a null or oddly formatted timestamp for a single interval is a bad
-    afternoon, not a reason to plan with no tariff at all.
+    # Today's sensor carries no unit attribute: the chain falls through to tomorrow's kr unit.
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_today_no_unit"] = {"state": "1.5", "prices_today": entries}
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_tomorrow_kr"] = {"state": "1.5", "unit_of_measurement": "kr/kWh", "prices_tomorrow": entries}
+    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today_no_unit", "sensor.stromligning_tomorrow_kr")
+    if rates.get(0) != 150.0:
+        print(f"ERROR: missing today unit should fall through to tomorrow's kr unit: minute 0 = {rates.get(0)}")
+        failed = 1
+
+    # Tomorrow only: unit_today is never evaluated, tomorrow's unit drives the scaling.
+    rates = my_predbat.fetch_stromligning_rates(None, "sensor.stromligning_tomorrow_kr")
+    if rates.get(0) != 150.0:
+        print(f"ERROR: tomorrow-only fetch should scale from tomorrow's unit: minute 0 = {rates.get(0)}")
+        failed = 1
+
+    # Neither entity: nothing to read, no rates, no exception.
+    rates = my_predbat.fetch_stromligning_rates(None, None)
+    if rates != {}:
+        print(f"ERROR: no entities should yield no rates, got {rates}")
+        failed = 1
+
+    return failed
+
+
+def _test_prices_fallback(my_predbat):
+    """Some integrations expose a single 'prices' list instead of per-day attributes; both the
+    today and tomorrow paths fall back to it."""
+    failed = 0
+    midnight = my_predbat.midnight_utc
+    my_predbat.forecast_days = 1
+
+    today_entries = [_entry(0, 15, 5.0, midnight), _entry(1440, 1455, 6.0, midnight)]
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_bare_today"] = {"state": "5.0", "unit_of_measurement": "EUR/kWh", "prices": today_entries[:1]}
+    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_bare_today", None)
+    if rates.get(0) != 5.0 or set(rates.keys()) != {m for m in range(0, 15)}:
+        print(f"ERROR: 'prices' fallback for today failed: minute 0 = {rates.get(0)}, keys = {sorted(rates.keys())[:5]}")
+        failed = 1
+
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_bare_tomorrow"] = {"state": "5.0", "unit_of_measurement": "EUR/kWh", "prices": today_entries[1:]}
+    rates = my_predbat.fetch_stromligning_rates(None, "sensor.stromligning_bare_tomorrow")
+    if rates.get(1440) != 6.0 or set(rates.keys()) != {m for m in range(1440, 1455)}:
+        print(f"ERROR: 'prices' fallback for tomorrow failed: minute 1440 = {rates.get(1440)}, keys = {sorted(rates.keys())[:5]}")
+        failed = 1
+
+    return failed
+
+
+def _test_missing_data_warns(my_predbat):
+    """A sensor that exists but carries no price attributes logs the documented warning and
+    yields no rates; so does a sensor that does not exist at all."""
+    failed = 0
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_empty"] = {"state": "0.0", "unit_of_measurement": "EUR/kWh"}
+
+    messages = []
+    saved_log = my_predbat.log
+    my_predbat.log = messages.append
+    try:
+        rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_empty", "sensor.stromligning_absent")
+    finally:
+        my_predbat.log = saved_log
+
+    if rates != {}:
+        print(f"ERROR: no price attributes should yield no rates, got {rates}")
+        failed = 1
+    warnings = [m for m in messages if "No Strømligning data" in str(m)]
+    if len(warnings) != 2:
+        print(f"ERROR: expected one warning per sensor without data, got {len(warnings)}: {warnings}")
+        failed = 1
+
+    return failed
+
+
+def _test_invalid_timestamps(my_predbat):
+    """Entries whose start or end cannot be parsed are dropped with a warning; valid entries in
+    an all-invalid feed never reach the mapping, and the fetch returns no rates rather than raising.
+
+    Note: a feed mixing parseable and unparseable start stamps would raise TypeError in the sort
+    (aware vs naive datetime.min keys) - surfaced to the campaign report, not pinned here.
     """
-    print("*** Running test: unparseable entries are skipped")
     failed = 0
     midnight = my_predbat.midnight_utc
 
-    good = _quarters(midnight, 0, 1, first_price=3.0, step=0.0)
-    bad = [
+    # All starts unparseable on purpose: one valid start among invalid ones would mix
+    # naive datetime.min and aware sort keys and raise TypeError (latent module bug,
+    # surfaced in the campaign report rather than pinned here).
+    entries = [
+        {"price": 1.0, "start": "not-a-date", "end": "also-not-a-date"},
+        {"price": 2.0, "start": None, "end": None},
+        {"price": 3.0, "start": "garbage", "end": midnight.isoformat()},
+    ]
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_bad"] = {"state": "1.0", "unit_of_measurement": "EUR/kWh", "prices_today": entries}
+
+    messages = []
+    saved_log = my_predbat.log
+    my_predbat.log = messages.append
+    try:
+        rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_bad", None)
+    finally:
+        my_predbat.log = saved_log
+
+    if rates != {}:
+        print(f"ERROR: an all-invalid feed should yield no rates, got {rates}")
+        failed = 1
+    if not any("Invalid time format" in str(m) for m in messages):
+        print(f"ERROR: expected an 'Invalid time format' warning, got {messages}")
+        failed = 1
+
+    return failed
+
+
+def _test_mixed_timestamps(my_predbat):
+    """One malformed interval in an otherwise good feed must not cost the whole feed.
+
+    The sort used to fall back to a naive datetime.min for an unparseable start, which compared
+    against the aware starts of the good entries raised TypeError and lost every rate. The sort key
+    now never mixes the two kinds, so only the bad intervals are dropped.
+    """
+    failed = 0
+    midnight = my_predbat.midnight_utc
+    entries = [
         {"price": 99.0, "start": "not-a-timestamp", "end": "also-not"},
         {"price": 98.0, "start": None, "end": None},
-        {"price": 97.0, "start": (midnight + timedelta(minutes=15)).isoformat()},
+        _entry(0, 15, 3.0, midnight),
     ]
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_mixed"] = {"state": "1.0", "unit_of_measurement": "EUR/kWh", "prices_today": entries}
 
-    _publish(my_predbat, "sensor.stromligning_today", prices_today=bad + good)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-
-    failed |= _check("skipped: good entry kept", rates.get(0), 3.0)
-    failed |= _check("skipped: only the good entry survives", len(rates), 15)
-    return failed
-
-
-def test_a_zulu_timestamp_is_understood(my_predbat):
-    """Timestamps ending in Z are the same instant as +00:00, and must land on the same minutes."""
-    print("*** Running test: a Zulu timestamp is understood")
-    failed = 0
-    midnight = my_predbat.midnight_utc
-    start = midnight + timedelta(minutes=60)
-
-    # midnight_utc is local midnight, so convert before stamping a Z on it - the point of the test
-    # is that "Z" and "+00:00" name the same instant, not that they name the same wall clock
-    def zulu(when):
-        """Format an aware datetime as a UTC timestamp with a Z suffix."""
-        return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    entry = [{"price": 4.0, "start": zulu(start), "end": zulu(start + timedelta(minutes=15))}]
-    _publish(my_predbat, "sensor.stromligning_today", prices_today=entry)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-
-    failed |= _check("zulu: parsed onto the right minute", rates.get(60), 4.0)
-    failed |= _check("zulu: fills its quarter hour", len(rates), 15)
-    return failed
-
-
-def test_an_interval_ending_at_midnight_rolls_over(my_predbat):
-    """
-    A 23:00-00:00 interval whose end is stamped on the same day still covers the last hour.
-
-    Some feeds write the closing midnight as the same date rather than the next, which would
-    otherwise produce an interval that ends before it starts and fill nothing.
-    """
-    print("*** Running test: an interval ending at midnight rolls over")
-    failed = 0
-    midnight = my_predbat.midnight_utc
-    start = midnight + timedelta(minutes=23 * 60 + 45)
-
-    entry = [{"price": 6.0, "start": start.isoformat(), "end": midnight.isoformat()}]
-    _publish(my_predbat, "sensor.stromligning_today", prices_today=entry)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-
-    failed |= _check("rollover: last quarter of the day filled", rates.get(23 * 60 + 45), 6.0)
-    failed |= _check("rollover: right up to midnight", rates.get(24 * 60 - 1), 6.0)
-    failed |= _check("rollover: not past midnight", rates.get(24 * 60, None), None)
-    return failed
-
-
-def test_rates_outside_the_forecast_window_are_dropped(my_predbat):
-    """Prices further out than Predbat plans for are discarded rather than growing the map."""
-    print("*** Running test: rates outside the forecast window are dropped")
-    failed = 0
-    midnight = my_predbat.midnight_utc
-    horizon_days = my_predbat.forecast_days + 1
-
-    beyond = _quarters(midnight, (horizon_days + 1) * 24 * 60, 2, first_price=8.0, step=0.0)
-    inside = _quarters(midnight, 0, 1, first_price=2.0, step=0.0)
-
-    _publish(my_predbat, "sensor.stromligning_today", prices_today=inside + beyond)
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-
-    failed |= _check("horizon: inside kept", rates.get(0), 2.0)
-    failed |= _check("horizon: beyond dropped", len(rates), 15)
-    return failed
-
-
-def test_empty_sensor_attributes_warn_and_return_nothing(my_predbat):
-    """A sensor with no price attributes yields no rates rather than a crash."""
-    print("*** Running test: empty sensor attributes return nothing")
-    failed = 0
-
-    _publish(my_predbat, "sensor.stromligning_today")
-    _publish(my_predbat, "sensor.stromligning_tomorrow")
-    rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", "sensor.stromligning_tomorrow")
-    failed |= _check("empty attributes: no rates", rates, {})
-    return failed
-
-
-def test_an_adjust_key_is_accepted(my_predbat):
-    """The adjust_key hook is accepted and leaves the rates alone, since nothing implements it yet."""
-    print("*** Running test: an adjust key is accepted")
-    failed = 0
-    midnight = my_predbat.midnight_utc
-
-    _publish(my_predbat, "sensor.stromligning_today", prices_today=_quarters(midnight, 0, 1, first_price=2.5, step=0.0))
-    plain = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None)
-    adjusted = my_predbat.fetch_stromligning_rates("sensor.stromligning_today", None, adjust_key="is_intelligent_adjusted")
-
-    failed |= _check("adjust key: rates unchanged", adjusted, plain)
-    return failed
-
-
-def test_a_naive_midnight_still_works(my_predbat):
-    """
-    A naive midnight cannot be subtracted from an aware timestamp, so the reader falls back.
-
-    config_root and the timezone setup differ between deployments, and one that hands over a naive
-    midnight must still produce rates rather than a TypeError halfway through the fetch.
-    """
-    print("*** Running test: a naive midnight still works")
-    failed = 0
-    midnight = my_predbat.midnight_utc
-    naive_midnight = midnight.replace(tzinfo=None)
-
-    entries = _quarters(midnight, 30, 2, first_price=1.0, step=1.0)
-    rates = my_predbat._minute_data_stromligning_rates(entries, my_predbat.forecast_days + 1, naive_midnight)
-
-    failed |= _check("naive midnight: first interval", rates.get(30), 1.0)
-    failed |= _check("naive midnight: second interval", rates.get(45), 2.0)
-    failed |= _check("naive midnight: two quarters filled", len(rates), 30)
-    return failed
-
-
-def test_the_timestamp_parser_matches_the_one_that_shadows_it(my_predbat):
-    """
-    Stromligning._parse_iso is shadowed, so pin it against the implementation that actually runs.
-
-    PredBat lists Energidataservice before Stromligning in its bases, and both define _parse_iso, so
-    the Energidataservice one wins for every Stromligning call. The two are identical today; this
-    test is what fails if someone edits one of them and quietly changes the other provider's
-    behaviour - or believes they have changed Stromligning's when they have not.
-    """
-    print("*** Running test: the timestamp parser matches the one that shadows it")
-    failed = 0
-
-    shadowed = Stromligning._parse_iso
-    effective = type(my_predbat)._parse_iso
-    failed |= _check("parser: Energidataservice is the one that runs", effective, Energidataservice._parse_iso)
-
-    samples = [
-        None,
-        "",
-        "2026-08-20T01:00:00+00:00",
-        "2026-08-20T01:00:00Z",
-        "2026-08-20T01:00:00",
-        "2026-08-20",
-        "not-a-timestamp",
-        12345,
-    ]
-    for sample in samples:
-        failed |= _check("parser: same answer for {!r}".format(sample), shadowed(my_predbat, sample), effective(my_predbat, sample))
-    return failed
-
-
-def run_stromligning_tests(my_predbat):
-    """Run the Strømligning rate provider tests, returning non-zero if any failed."""
-    print("**** Running Strømligning tests ****")
-    failed = 0
-    saved_debug = my_predbat.debug_enable
-    my_predbat.debug_enable = True  # exercises the debug logging branch too
-
+    saved_log = my_predbat.log
+    my_predbat.log = lambda *args, **kwargs: None
     try:
-        for test in (
-            test_no_sensors_returns_nothing,
-            test_todays_prices_become_per_minute_rates,
-            test_prices_attribute_is_a_fallback,
-            test_both_days_are_merged,
-            test_kroner_prices_are_scaled_to_ore,
-            test_out_of_order_entries_are_sorted,
-            test_unparseable_entries_are_skipped,
-            test_a_zulu_timestamp_is_understood,
-            test_an_interval_ending_at_midnight_rolls_over,
-            test_rates_outside_the_forecast_window_are_dropped,
-            test_empty_sensor_attributes_warn_and_return_nothing,
-            test_an_adjust_key_is_accepted,
-            test_a_naive_midnight_still_works,
-            test_the_timestamp_parser_matches_the_one_that_shadows_it,
-        ):
-            failed |= test(my_predbat)
+        rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_mixed", None)
+    finally:
+        my_predbat.log = saved_log
+
+    if rates.get(0) is None or len(rates) != 15:
+        print(f"ERROR: a mixed feed should keep the good 15 minutes, got {len(rates)} minutes, minute 0 {rates.get(0)}")
+        failed = 1
+    return failed
+
+
+def _test_naive_midnight(my_predbat):
+    """A naive midnight_utc makes the subtraction raise TypeError; the fallback strips tzinfo
+    from the parsed start and maps the wall-clock minute instead."""
+    failed = 0
+    naive_midnight = datetime(2026, 12, 6, 0, 0, 0)
+    entries = [
+        {"price": 4.0, "start": "2026-12-06T06:00:00+00:00", "end": "2026-12-06T06:15:00+00:00"},
+        {"price": 8.0, "start": "2026-12-06T00:30:00+00:00", "end": "2026-12-06T00:45:00+00:00"},
+    ]
+
+    rates = my_predbat._minute_data_stromligning_rates(entries, 1, naive_midnight, scale=1.0)
+
+    if rates.get(360) != 4.0 or rates.get(374) != 4.0:
+        print(f"ERROR: 06:00 entry should map to minutes 360-374 against a naive midnight: {rates.get(360)}, {rates.get(374)}")
+        failed = 1
+    if rates.get(30) != 8.0 or rates.get(44) != 8.0:
+        print(f"ERROR: 00:30 entry should map to minutes 30-44 against a naive midnight: {rates.get(30)}, {rates.get(44)}")
+        failed = 1
+    if set(rates.keys()) != set(range(30, 45)) | set(range(360, 375)):
+        print(f"ERROR: unexpected minute keys: {sorted(rates.keys())}")
+        failed = 1
+
+    return failed
+
+
+def _test_same_day_wrap(my_predbat):
+    """A feed that expresses 23:00-00:00 with the end on the same date gets the end rolled a
+    day forward, filling minutes 1380-1439."""
+    failed = 0
+    midnight = datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)
+    entries = [
+        {"price": 9.0, "start": "2026-12-06T23:00:00+00:00", "end": "2026-12-06T00:00:00+00:00"},
+    ]
+
+    rates = my_predbat._minute_data_stromligning_rates(entries, 1, midnight, scale=1.0)
+
+    if set(rates.keys()) != set(range(1380, 1440)):
+        print(f"ERROR: wrapped entry should fill minutes 1380-1439, got {sorted(rates.keys())[:5]}...{sorted(rates.keys())[-5:]}")
+        failed = 1
+    if any(v != 9.0 for v in rates.values()):
+        print(f"ERROR: wrapped entry rates should all be 9.0: {set(rates.values())}")
+        failed = 1
+
+    return failed
+
+
+def _test_window_bounds(my_predbat):
+    """Minutes beyond +/- forecast_days days from midnight are outside the mapping's window;
+    adjust_key is accepted (the intelligent-adjustment hook is currently a no-op)."""
+    failed = 0
+    midnight = datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)
+    entries = [
+        {"price": 1.0, "start": (midnight + timedelta(minutes=720)).isoformat(), "end": (midnight + timedelta(minutes=735)).isoformat()},
+        {"price": 2.0, "start": (midnight + timedelta(minutes=2000)).isoformat(), "end": (midnight + timedelta(minutes=2015)).isoformat()},
+        {"price": 3.0, "start": (midnight - timedelta(minutes=2000)).isoformat(), "end": (midnight - timedelta(minutes=1985)).isoformat()},
+    ]
+
+    rates = my_predbat._minute_data_stromligning_rates(entries, 1, midnight, scale=1.0, adjust_key="is_intelligent_adjusted")
+
+    if rates.get(720) != 1.0 or rates.get(734) != 1.0:
+        print(f"ERROR: in-window entry should map to minutes 720-734: {rates.get(720)}, {rates.get(734)}")
+        failed = 1
+    out_of_window = [m for m in rates if m not in range(720, 735)]
+    if out_of_window:
+        print(f"ERROR: out-of-window minutes leaked into the map: {sorted(out_of_window)}")
+        failed = 1
+
+    # The adjust_key hook is a documented no-op today: rates are identical with and without it.
+    rates_no_key = my_predbat._minute_data_stromligning_rates(entries, 1, midnight, scale=1.0)
+    if rates != rates_no_key:
+        print("ERROR: adjust_key changed the rate map; the hook is documented as a no-op")
+        failed = 1
+
+    return failed
+
+
+def _test_parse_iso(my_predbat):
+    """Stromligning._parse_iso called directly on the class: PredBat's MRO puts
+    Energidataservice's byte-identical copy ahead of this module's, so calling through
+    my_predbat._parse_iso would exercise that other module's function instead. The parser
+    tolerates missing input, a Z suffix, an explicit offset and a naive stamp; anything
+    else is None rather than an exception."""
+    failed = 0
+
+    cases = [
+        (None, None),
+        ("", None),
+        ("garbage", None),
+        ("2026-12-06T06:00:00Z", datetime(2026, 12, 6, 6, 0, 0, tzinfo=timezone.utc)),
+        ("2026-12-06T06:00:00+00:00", datetime(2026, 12, 6, 6, 0, 0, tzinfo=timezone.utc)),
+        ("2026-12-06T07:00:00+01:00", datetime(2026, 12, 6, 6, 0, 0, tzinfo=timezone.utc)),
+    ]
+    for raw, expected in cases:
+        parsed = Stromligning._parse_iso(my_predbat, raw)
+        if parsed != expected:
+            print(f"ERROR: _parse_iso({raw!r}) = {parsed!r}, expected {expected!r}")
+            failed = 1
+
+    naive = Stromligning._parse_iso(my_predbat, "2026-12-06T06:00:00")
+    if naive != datetime(2026, 12, 6, 6, 0, 0) or naive.tzinfo is not None:
+        print(f"ERROR: a stamp without an offset should parse naive, got {naive!r}")
+        failed = 1
+
+    return failed
+
+
+def _test_debug_log(my_predbat):
+    """debug_enable turns on the fetch log line naming the sensors being read."""
+    failed = 0
+    my_predbat.ha_interface.dummy_items["sensor.stromligning_dbg"] = {"state": "1.0", "unit_of_measurement": "EUR/kWh", "prices_today": [_entry(0, 15, 1.0, my_predbat.midnight_utc)]}
+
+    messages = []
+    saved_debug = my_predbat.debug_enable
+    saved_log = my_predbat.log
+    my_predbat.debug_enable = True
+    my_predbat.log = messages.append
+    try:
+        rates = my_predbat.fetch_stromligning_rates("sensor.stromligning_dbg", None)
     finally:
         my_predbat.debug_enable = saved_debug
-        for entity in ("sensor.stromligning_today", "sensor.stromligning_tomorrow"):
-            my_predbat.ha_interface.dummy_items.pop(entity, None)
+        my_predbat.log = saved_log
+
+    if rates.get(0) != 1.0:
+        print(f"ERROR: debug-enabled fetch lost the rate: {rates.get(0)}")
+        failed = 1
+    if not any("Fetch Strømligning rates from" in str(m) for m in messages):
+        print(f"ERROR: debug_enable should log the sensors being fetched: {messages}")
+        failed = 1
 
     return failed
