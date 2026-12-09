@@ -23,7 +23,7 @@ source setup.csh
 # Run all tests:
 ./run_all
 
-# Skip slow tests (used by CI):
+# Skip slow tests (used by CI). A whole-suite run uses up to 4 worker processes at once; --jobs 1 runs it in one:
 ./run_all --quick
 
 # Run a specific test by name (its --list name or its function name):
@@ -38,18 +38,15 @@ source setup.csh
 # List all available test names:
 ./run_all --list
 
-# Stop at the first failure (the runner otherwise reports every failing test):
-./run_all --fail-fast
-
-# Give each test a fresh PredBat instance, to find tests coupled to suite order:
-./run_all --quick --isolate
+# Run in one process with every test's full output (run_all otherwise uses parallel workers):
+./run_all --quick --jobs 1
 
 # Coverage analysis:
 ./run_cov --quick
 # Then open htmlcov/index.html
 ```
 
-The `run_all` script is a thin wrapper; you can run `unit_test.py` directly from the `coverage/` directory (it needs to be the working directory so relative paths resolve).
+The runner stops at the first failure (each `--jobs` worker stops at its own first failure and lists the tests that never ran). The `run_all` script is a thin wrapper; you can run `unit_test.py` directly from the `coverage/` directory (it needs to be the working directory so relative paths resolve).
 
 **Live-instance collision**: `tests/test_web_if.py` posts to a hardcoded `http://127.0.0.1:5052`. On a machine that also runs a live Predbat instance bound to that port (e.g. via Docker), the test's POSTs — including `/restart` and mode changes — land on the live instance instead of the test's own web server. Changing `coverage/apps.yaml`'s `web_port` does not help, since the test's client target is hardcoded separately from the server it starts. Check for anything already bound to port 5052 (`docker ps`, `lsof -i :5052`) before running the full or `--quick` suite anywhere a live instance might be running.
 
@@ -182,35 +179,42 @@ mkdocs serve   # Live preview at http://localhost:8000
 
 When adding a new doc page, add it to `mkdocs.yml`. The published site at <https://springfall2008.github.io/batpred/> is built automatically from `main` via GitHub Actions.
 
-## C++ Kernel Note (fork)
+## C++ Kernel Note
 
-**The fork's kernel source is not upstream's.** Both sit at ABI/parity 7/14, but this fork carries its own C++ work on top: an exact-integer `round_py` fast path (~7ns vs upstream's ~96ns snprintf/strtod), a `shared_ptr` context map so `pk_context_free` on another thread cannot free a running context, a `calc_percent_limit` clamp at zero, the `pk_round_py_test` hook, and a `kernel_n_steps` guard. Because the revision numbers match upstream's, **the loader cannot tell fork binaries from upstream ones** — so on any upstream merge that touches `prediction_kernel.cpp`, taking either side's `.so` files wholesale is wrong. Merge the source, then rebuild all six `prediction_kernel_lib_*.so` from the merged tree via `build_kernel_cross.sh` (needs zig; `ZIG=/path/to/zig bash apps/predbat/build_kernel_cross.sh`) and confirm with `./run_all --test kernel_parity`.
+Since v720.0.0 the fork carries **no kernel changes of its own**: `prediction_kernel.cpp`, `prediction_kernel.py` and all six `prediction_kernel_lib_*.so` binaries are upstream's, byte for byte. On an upstream merge take upstream's side of all of them; nothing needs rebuilding. (Up to v719 the fork had its own `round_py` fast path and context-map changes; upstream has since shipped its own `round_py` fast path, so they were dropped.)
 
-Any behavioural change to `prediction.py`'s hot loop must still be mirrored in `prediction_kernel.cpp` with `KERNEL_PARITY_REVISION` and `PK_PARITY_REVISION` both bumped, followed by a rebuild of all six binaries.
+Any behavioural change to `prediction.py`'s hot loop must still be mirrored in `prediction_kernel.cpp` with `KERNEL_PARITY_REVISION` and `PK_PARITY_REVISION` both bumped, followed by a rebuild of all six binaries (`ZIG=/path/to/zig bash apps/predbat/build_kernel_cross.sh`, then `./run_all --test kernel_parity`). Avoid this in the fork - send such changes upstream instead.
 
 ## Fork-Specific Notes
 
-This repository is a personal fork of `springfall2008/batpred` (currently based on upstream v9.7.11). Fork changes on top of upstream:
+This repository is a personal fork of `springfall2008/batpred` (currently based on upstream v10.0.0). The fork is kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream as PRs. Fork changes on top of upstream:
 
-- **Custom web dashboard** — the port-5052 web UI has a `/dash_entities` page and a redesigned power flow diagram (`web.py`, `web_helper.py`)
-- **DB history fix** — `db_manager`/HA history returns correct results for entities with no state change inside the query window
-- **GivTCP export-target robustness** — `givtcp_rest.py` treats GivTCP's own POST acknowledgement as proof a discharge-target write landed (some inverters never read the register back), and suppresses the every-cycle rewrite for a target already seen to be unwritable (`base.rest_discharge_target_unwritable`). Ported into the component when upstream moved REST out of `inverter.py`.
-- **Fork release pipeline** — see below
+- **Database fixes** (`db_engine.py`, `db_manager.py`, `ha.py`) - history for entities with no state change in the window, `db_primary` records only entities Predbat tracks, prune cut-off format, `db_days_daily` retention, nightly prune + conditional VACUUM, corruption retry/quarantine only on positive evidence, runtime connection recovery. Offered upstream on branch `upstream-pr/database-fixes`.
+- **Debug dump load speed-up** (`userinterface.py` `DebugYamlLoader`) - ~20% faster loading. Offered upstream on branch `upstream-pr/debug-yaml-speed`.
+- **Octopus Intelligent** (`octopus.py`) - completed dispatches stay priced after a device is suspended or Predbat restarts, follow the plugged-in car, remove a deregistered device's entities, record refused saving-session joins, configurable API refresh intervals (`octopus_api_*_refresh_minutes`), dispatch status banner on the classic Plan page.
+- **Compare yesterday** (`compare.py`, `compare_yesterday`) - replay yesterday's actual load, PV and rates on every tariff.
+- **Plan archive** (`plan_archive.py`, `plan_archive_days`/`plan_archive_interval`) - past plans and comparison runs, viewable on the classic Plan and Compare pages.
+- **Planner extras** - `calculate_horizon_ignore_sessions`, `car_charging_soc_max_age`, purple IOG dispatch cells in the plan.
+- **History-to-minute conversion speed-up** (`utils.py` `minute_data`, `fetch.py`) - ~11% off each cycle.
+- **Annual heat-pump comparison** (`annual_heat.py` and friends) and the EDF/E.ON annual tariff catalogue.
+- **Strømligning mixed-feed fix** (`stromligning.py`) - one bad timestamp no longer loses the whole feed.
+- **Fork release pipeline** - see below.
+
+The fork's custom web dashboard (`/dash_entities`, redesigned power flow) was retired in v720.0.0 in favour of upstream's new web interface (`/ui/`, opt-in). The fork's GivTCP export-target handling was dropped at the same time. The fork's web features above appear on the classic pages (still the default), not in the new interface.
 
 ### Release Process (fork)
 
-Releases were versioned `v712.xx` up to v712.40, and `v713.x.y` from the upstream v9.5.3 merge - kept deliberately above upstream's `v9.x` scheme so nothing reads a fork release as older. To cut a release:
+Releases were versioned `v712.xx` up to v712.40, and `v713.x.y` onwards from the upstream v9.5.3 merge - kept deliberately above upstream's version scheme (upstream is now v10.x) so nothing reads a fork release as older. To cut a release:
 
-1. Bump `THIS_VERSION` in `apps/predbat/predbat.py` (e.g. `v713.0.1`)
-2. Merge to `main` — `.github/workflows/release.yml` derives the tag from `THIS_VERSION` on push to `main` and creates the GitHub release automatically (skips if the tag already exists)
+1. Bump `THIS_VERSION` in `apps/predbat/predbat.py` (e.g. `v720.0.1`)
+2. Merge to `main` - `.github/workflows/release.yml` derives the tag from `THIS_VERSION` on push to `main` and creates the GitHub release automatically (skips if the tag already exists)
 
-Installations tracking this fork self-update from these releases via Predbat's built-in updater (`github.py` points at `dandwhelan/batpred`).
+Installations tracking this fork self-update from these releases via Predbat's built-in updater (`download.py`/`github.py` point at `dandwhelan/batpred`).
 
 ### Merging from upstream
 
-When merging `upstream/main`, preserve the custom dashboard, the GivTCP export-target handling, the database changes and the fork release workflow. FIT support was removed in v712.35.
+When merging `upstream/main`, preserve the fork changes listed above and the fork release workflow. Take upstream's side for the kernel files, `web.py`'s layout (re-apply only the plan archive, dispatch banner and compare-yesterday hooks), `givtcp_rest.py` and CI workflows. Drop a fork change once upstream merges its equivalent.
 
-<!-- gitnexus:start -->
 ## GitNexus — Code Intelligence
 
 This project is indexed by GitNexus as **batpred**. Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.

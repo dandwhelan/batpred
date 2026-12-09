@@ -10,6 +10,7 @@
 #
 # Helper functions for web pages
 
+import html
 
 """Web UI component generators for CSS and JavaScript.
 
@@ -18,69 +19,6 @@ all web dashboard UI components including charts (ApexCharts), entity
 selectors, form controls, code editors (CodeMirror), modals, and responsive
 navigation menus.
 """
-
-# Categorical chart palette, colour-vision-deficiency validated for the light and
-# dark surfaces.  Slots are assigned to series in this fixed order; the dark column
-# is the same eight hues re-stepped for the dark surface, not a separate palette.
-CHART_PALETTE_LIGHT = ["#2a78d6", "#1baf7a", "#eda100", "#008300", "#4a3aa7", "#e34948", "#e87ba4", "#eb6834"]
-CHART_PALETTE_DARK = ["#3987e5", "#199e70", "#c98500", "#008300", "#9085e9", "#e66767", "#d55181", "#d95926"]
-
-# Chart chrome: axis/label ink, hairline gridlines and the annotation accents
-CHART_INK_LIGHT = "#52514e"
-CHART_INK_DARK = "#c3c2b7"
-CHART_GRID_LIGHT = "#e1e0d9"
-CHART_GRID_DARK = "#2c2c2a"
-CHART_ACCENT_LIGHT = "#4a3aa7"
-CHART_ACCENT_DARK = "#9085e9"
-CHART_MUTED = "#898781"
-CHART_FONT_STACK = "system-ui, -apple-system, 'Segoe UI', sans-serif"
-
-
-def get_chart_theme_js():
-    """
-    Return shared JavaScript helpers used by every ApexCharts chart: dark-mode
-    detection, the categorical palettes and a debounced resize handler that
-    redraws registered charts in place (instead of reloading the page).
-    """
-    return """
-<script>
-var pbChartDark = document.documentElement.classList.contains('dark-mode') || (document.body && document.body.classList.contains('dark-mode'));
-var pbChartPalette = pbChartDark ? %s : %s;
-var pbChartInk = pbChartDark ? '%s' : '%s';
-var pbChartGrid = pbChartDark ? '%s' : '%s';
-var pbChartAccent = pbChartDark ? '%s' : '%s';
-var pbChartFont = "%s";
-window._pbCharts = window._pbCharts || [];
-function pbRegisterChart(chart, sizer) {
-    window._pbCharts.push({chart: chart, sizer: sizer});
-    if (!window._pbResizeHooked) {
-        window._pbResizeHooked = true;
-        var pbResizeTimer;
-        window.addEventListener('resize', function() {
-            clearTimeout(pbResizeTimer);
-            pbResizeTimer = setTimeout(function() {
-                window._pbCharts.forEach(function(entry) {
-                    if (entry.sizer) {
-                        var size = entry.sizer();
-                        entry.chart.updateOptions({chart: {width: size.width, height: size.height}}, false, false);
-                    }
-                });
-            }, 150);
-        });
-    }
-}
-</script>
-""" % (
-        str(CHART_PALETTE_DARK).replace("'", '"'),
-        str(CHART_PALETTE_LIGHT).replace("'", '"'),
-        CHART_INK_DARK,
-        CHART_INK_LIGHT,
-        CHART_GRID_DARK,
-        CHART_GRID_LIGHT,
-        CHART_ACCENT_DARK,
-        CHART_ACCENT_LIGHT,
-        CHART_FONT_STACK,
-    )
 
 
 def get_refresh_inverter_js():
@@ -632,11 +570,6 @@ def get_entity_css():
         .entity-search-container {
             position: relative;
         }
-        @media (max-width: 768px) {
-            .entity-dropdown {
-                min-width: 0 !important;
-            }
-        }
         .entity-dropdown {
             position: absolute;
             top: 100%;
@@ -933,7 +866,7 @@ let pendingChanges = {{}};
 
 // All Home Assistant states for entity dropdown
 const allStates = """
-        + all_states_json
+        + all_states_json.replace("<", "\\u003c")
         + """;
 function showMessage(message, type) {
     const container = document.getElementById('messageContainer');
@@ -1248,8 +1181,8 @@ function populateEntityDropdown(rowId, currentValue, filterText = '') {
         }
 
         option.innerHTML = `
-            <div class="entity-name">${entityId}</div>
-            <div class="entity-value">${entityValue}${unit_of_measurement}</div>
+            <div class="entity-name">${escapeHtml(entityId)}</div>
+            <div class="entity-value">${escapeHtml(entityValue)}${escapeHtml(unit_of_measurement)}</div>
         `;
 
         option.addEventListener('click', () => {
@@ -1467,8 +1400,8 @@ function populateNestedEntityDropdown(rowId, currentValue, filterText = '') {
         }
 
         option.innerHTML = `
-            <div class="entity-name">${entityId}</div>
-            <div class="entity-value">${entityValue}${unit_of_measurement}</div>
+            <div class="entity-name">${escapeHtml(entityId)}</div>
+            <div class="entity-value">${escapeHtml(entityValue)}${escapeHtml(unit_of_measurement)}</div>
         `;
 
         option.addEventListener('click', () => {
@@ -2120,17 +2053,6 @@ def get_filter_css():
             color: #e0e0e0;
             border-color: #555;
         }
-        @media (max-width: 768px) {
-            .filter-container {
-                flex-wrap: wrap;
-                gap: 8px;
-            }
-            .filter-input {
-                flex: 1;
-                width: auto;
-                min-width: 0;
-            }
-        }
         </style>
     """
     return text
@@ -2687,23 +2609,6 @@ body.dark-mode .confirmation-dialog h3 {
     box-shadow: 0 2px 4px rgba(0,0,0,0.1);
 }
 
-/* On small screens let the dropdown and inputs shrink to the viewport;
-   !important is needed to beat the inline min-width styles set by the
-   nested entity editor JavaScript */
-@media (max-width: 768px) {
-    .entity-dropdown-container,
-    .entity-search-input,
-    .entity-dropdown {
-        min-width: 0 !important;
-        width: 100% !important;
-        box-sizing: border-box;
-    }
-    .edit-input {
-        width: 100%;
-        box-sizing: border-box;
-    }
-}
-
 .entity-option {
     padding: 8px;
     cursor: pointer;
@@ -2853,56 +2758,6 @@ function toggleAllSections() {
     saveSectionState();
 }
 
-function applyEntFilter() {
-    var q = (window.__entQuery || '').trim().toLowerCase();
-    var app = window.__entApp || '';
-    var rows = document.querySelectorAll('.ent-table tbody tr.ent-row');
-    rows.forEach(function(row) {
-        var matchApp = !app || row.getAttribute('data-app') === app;
-        var matchText = !q || row.textContent.toLowerCase().indexOf(q) !== -1;
-        var show = matchApp && matchText;
-        row.style.display = show ? '' : 'none';
-        var detail = row.nextElementSibling;
-        if (detail && detail.classList.contains('ent-detail')) {
-            detail.style.display = 'none';
-            row.classList.remove('ent-open');
-            var caret = row.querySelector('.ent-caret');
-            if (caret) caret.style.transform = '';
-        }
-    });
-}
-
-function filterEntities(q) {
-    window.__entQuery = q;
-    applyEntFilter();
-}
-
-function filterByApp(btn, app) {
-    window.__entApp = app;
-    document.querySelectorAll('.ent-chip').forEach(function(c) { c.classList.remove('active'); });
-    if (btn) btn.classList.add('active');
-    applyEntFilter();
-}
-
-function toggleEntRow(row) {
-    var detail = row.nextElementSibling;
-    if (!detail || !detail.classList.contains('ent-detail')) return;
-    var open = detail.style.display !== 'none';
-    detail.style.display = open ? 'none' : '';
-    row.classList.toggle('ent-open', !open);
-    row.setAttribute('aria-expanded', open ? 'false' : 'true');
-    var caret = row.querySelector('.ent-caret');
-    if (caret) caret.style.transform = open ? '' : 'rotate(90deg)';
-}
-
-function entRowKey(event, row) {
-    // Enter or Space activates the disclosure for keyboard users
-    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
-        event.preventDefault();
-        toggleEntRow(row);
-    }
-}
-
 // Restore state when page loads
 document.addEventListener('DOMContentLoaded', restoreSectionState);
 </script>
@@ -3003,237 +2858,6 @@ body.dark-mode .dashboard-section-header:hover {
 
 body.dark-mode .expand-icon {
     color: #4CAF50;
-}
-
-/* ---- Headline KPI cards ---- */
-.dash-kpi-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin: 4px 0 22px 0;
-}
-.kpi-card {
-    flex: 1 1 150px;
-    min-width: 140px;
-    background: #ffffff;
-    border: 1px solid #e3e6e3;
-    border-left: 4px solid #2E7D32;
-    border-radius: 8px;
-    padding: 12px 14px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.06);
-}
-.kpi-value {
-    font-size: 26px;
-    font-weight: 700;
-    line-height: 1.15;
-    color: #1f2937;
-    word-break: break-word;
-}
-.kpi-label {
-    font-size: 12px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: #6b7280;
-    margin-top: 4px;
-}
-.kpi-sub {
-    font-size: 13px;
-    color: #374151;
-    margin-top: 2px;
-}
-.kpi-brand   { border-left-color: #2E7D32; }
-.kpi-info    { border-left-color: #1565C0; }
-.kpi-ok      { border-left-color: #2E7D32; }
-.kpi-neutral { border-left-color: #6b7280; }
-.kpi-charge  { border-left-color: #1565C0; }
-.kpi-export  { border-left-color: #F57C00; }
-
-.dash-status-col { max-width: 520px; }
-
-/* Demoted debug/maintenance section */
-.dash-debug { margin: 18px 0; max-width: 520px; }
-.dash-debug > summary {
-    cursor: pointer;
-    font-weight: 600;
-    color: #6b7280;
-    padding: 6px 0;
-}
-
-/* Wide entity tables scroll within their own box instead of the whole page */
-.entity-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
-
-/* Dark mode for KPI cards */
-body.dark-mode .kpi-card {
-    background: #1e1e1e;
-    border-color: #333;
-}
-body.dark-mode .kpi-value { color: #f3f4f6; }
-body.dark-mode .kpi-label { color: #9ca3af; }
-body.dark-mode .kpi-sub { color: #d1d5db; }
-body.dark-mode .dash-debug > summary { color: #9ca3af; }
-
-/* Card-based two-column dash layout (redesign) */
-.dash-grid {
-    display: grid;
-    grid-template-columns: 1.3fr 1fr;
-    gap: 16px;
-    align-items: start;
-    margin-bottom: 16px;
-}
-.dash-card {
-    background: var(--pb-surface, #fff);
-    border: 1px solid var(--pb-line, #e3e6e3);
-    border-radius: 12px;
-    box-shadow: 0 1px 3px rgba(20,40,30,.06);
-    padding: 16px 18px;
-}
-.dash-card .card-title {
-    display: block;
-    font-size: 13px;
-    text-transform: uppercase;
-    letter-spacing: .05em;
-    color: var(--pb-muted, #5f6f66);
-    font-weight: 600;
-    margin: 0 0 12px;
-}
-/* Clean status rows inside the Status card (scoped so it doesn't affect other cards) */
-.dash-status-col table {
-    border: none;
-    border-radius: 0;
-    border-spacing: 0;
-    width: 100%;
-}
-.dash-status-col td {
-    border-bottom: 1px solid var(--pb-line, #eee);
-    padding: 8px 4px;
-    vertical-align: middle;
-}
-.dash-status-col tr:last-child td { border-bottom: none; }
-.dash-status-col td:first-child { color: var(--pb-muted, #5f6f66); width: 42%; }
-
-/* Entities card (clean Name / Entity / State table with filter chips) */
-.entities-card { margin-top: 16px; }
-.card-count { text-transform: none; letter-spacing: 0; color: var(--pb-muted, #888); font-weight: 500; margin-left: 6px; font-size: 13px; }
-.ent-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
-.ent-search-box { flex: 1 1 240px; min-width: 200px; }
-.ent-search-box input {
-    width: 100%; padding: 9px 12px; font: inherit;
-    border: 1px solid var(--pb-line, #ddd); border-radius: 9px;
-    background: var(--pb-surface, #fff); color: var(--pb-text, #333);
-}
-.ent-search-box input:focus-visible { outline: 2px solid #1565C0; outline-offset: 2px; }
-.ent-chip {
-    font: inherit; font-size: 13px; font-weight: 600; padding: 6px 12px;
-    border: 1px solid var(--pb-line, #ddd); border-radius: 999px;
-    background: var(--pb-surface, #fff); color: var(--pb-muted, #5f6f66); cursor: pointer;
-}
-.ent-chip:hover { border-color: var(--pb-brand, #2E7D32); color: var(--pb-text, #333); }
-.ent-chip.active { background: var(--pb-brand, #2E7D32); color: #fff; border-color: var(--pb-brand, #2E7D32); }
-.ent-table { width: 100%; border: none; border-radius: 0; border-spacing: 0; font-size: 14px; }
-.ent-table th {
-    background: transparent; color: var(--pb-muted, #5f6f66); text-transform: uppercase;
-    font-size: 11px; letter-spacing: .04em; font-weight: 600; text-align: left;
-    padding: 8px 10px; border-bottom: 1px solid var(--pb-line, #e3e6e3);
-}
-.ent-table th.st-col, .ent-table td.st-col { text-align: right; }
-.ent-table td { padding: 9px 10px; border-bottom: 1px solid var(--pb-line, #eee); vertical-align: top; }
-.ent-table .st-col { font-weight: 600; white-space: nowrap; }
-.ent-table .eid { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; color: var(--pb-muted, #888); }
-.ent-table .eid a { color: inherit; text-decoration: none; }
-.ent-table .eid a:hover { text-decoration: underline; }
-.ent-row.ent-expandable { cursor: pointer; }
-.ent-row.ent-expandable:hover { background: var(--pb-line, #f5f7f5); }
-.ent-caret { display: inline-block; color: var(--pb-muted, #888); font-size: 11px; transition: transform .15s; margin-right: 5px; }
-.ent-detail > td { background: var(--surface-2, #fafafa); padding: 6px 10px 12px; }
-body.dark-mode .ent-row.ent-expandable:hover { background: #262d28; }
-body.dark-mode .ent-detail > td { background: #1a201c; }
-
-.dash-refresh-btn {
-    background: #1565C0; color: #fff; border: none; padding: 7px 14px;
-    border-radius: 8px; cursor: pointer; font-weight: 600; font: inherit;
-}
-.dash-refresh-btn:hover { background: #0d4f97; }
-body.dark-mode .dash-refresh-btn { background: #1565C0 !important; color: #fff !important; }
-body.dark-mode .dash-refresh-btn:hover { background: #0d4f97 !important; }
-/* Isometric power-flow scene */
-.pf-scene { width: 100%; max-width: 560px; height: auto; display: block; margin: 0 auto; }
-.pf-ground { fill: #eef1f4; }
-.pf-wall-l { fill: #f9fafb; stroke: #d7dce1; stroke-width: 1; }
-.pf-wall-r { fill: #e2e7ec; stroke: #ccd3d9; stroke-width: 1; }
-.pf-roof { fill: #dbe1e8; stroke: #c5cdd5; stroke-width: 1; }
-.pf-panel { fill: #2c3e50; stroke: #1d2b3a; stroke-width: 0.005; }
-.pf-panel-line { stroke: #506b85; stroke-width: 1; }
-.pf-glass { fill: #bcd6e4; stroke: #9fb4c0; stroke-width: 1; }
-.pf-door { fill: #b0bec5; stroke: #90a4ae; stroke-width: 1; }
-.pf-pole { fill: #8d99a3; }
-.pf-wire { stroke: #8d99a3; stroke-width: 1.5; fill: none; }
-.pf-car-body { fill: #cfd8dc; stroke: #a4b0b7; stroke-width: 1; }
-.pf-wheel { fill: #37474f; }
-.pf-flow-base { fill: none; stroke-linecap: round; stroke-linejoin: round; }
-.pf-flow { fill: none; stroke-linecap: round; stroke-linejoin: round; animation: pf-dash 1.2s linear infinite; }
-.pf-flow-rev { animation-direction: reverse; }
-@keyframes pf-dash { to { stroke-dashoffset: -32; } }
-@media (prefers-reduced-motion: reduce) { .pf-flow { animation: none; } }
-body.dark-mode .pf-ground { fill: #23272b; }
-body.dark-mode .pf-wall-l { fill: #3a4148; stroke: #4c545c; }
-body.dark-mode .pf-wall-r { fill: #2d3339; stroke: #434b52; }
-body.dark-mode .pf-roof { fill: #333a41; stroke: #475058; }
-body.dark-mode .pf-glass { fill: #4a6273; stroke: #5d7a8d; }
-body.dark-mode .pf-door { fill: #4d585f; stroke: #5f6b73; }
-body.dark-mode .pf-pole, body.dark-mode .pf-wire { fill: #5c666e; stroke: #5c666e; }
-body.dark-mode .pf-wire { fill: none; }
-body.dark-mode .pf-car-body { fill: #465158; stroke: #57636b; }
-/* Battery elements are slate-coloured; lighten them so they stand out on the dark walls */
-body.dark-mode path.pf-batt { stroke: #90a4ae; }
-body.dark-mode rect.pf-batt { fill: #546e7a; }
-body.dark-mode circle.pf-batt { fill: #90a4ae; }
-/* Car charging arm - the base pink is dark enough for white pill text in light mode
-   but goes muddy against the dark scene, so lift it the same way pf-batt does */
-body.dark-mode path.pf-car { stroke: #f06292; }
-body.dark-mode rect.pf-car { fill: #c2185b; }
-body.dark-mode circle.pf-car { fill: #f06292; }
-
-.rate-chips { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
-.chip { font-size: 13px; font-weight: 600; padding: 5px 10px; border-radius: 8px; }
-.chip-imp { background: #fae9e7; color: #c0362c; }
-.chip-exp { background: #fbf0df; color: #b35e00; }
-.plan-text { line-height: 1.6; }
-.plan-text ul { margin: 0; padding-left: 18px; }
-.plan-text li { margin: 4px 0; }
-body.dark-mode .chip-imp { background: #311512; color: #ef9a93; }
-body.dark-mode .chip-exp { background: #33240c; color: #f0b860; }
-@media (max-width: 760px) { .dash-grid { grid-template-columns: 1fr; } }
-
-/* Next-action banner */
-.dash-banner {
-    display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px;
-    margin: 4px 0 18px; padding: 12px 16px; border-radius: 10px;
-    background: var(--pb-surface, #fff); border: 1px solid var(--pb-line, #e3e6e3);
-    border-left: 4px solid var(--pb-brand, #2E7D32); box-shadow: 0 1px 3px rgba(20,40,30,.06);
-}
-.dash-banner .b-lead { font-weight: 700; }
-.dash-banner .b-seg { color: var(--pb-muted, #5f6f66); font-size: 14px; }
-.dash-banner .b-seg b { color: var(--pb-text, #1f2933); font-weight: 600; }
-body.dark-mode .dash-banner .b-seg b { color: #e0e0e0; }
-
-/* Entity search */
-.entity-search { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0 14px; }
-.entity-search input {
-    flex: 1; min-width: 220px; max-width: 480px; padding: 9px 12px; font: inherit;
-    border: 1px solid var(--pb-line, #ddd); border-radius: 9px;
-    background: var(--pb-surface, #fff); color: var(--pb-text, #333);
-}
-.entity-search input:focus-visible { outline: 2px solid #1565C0; outline-offset: 2px; }
-
-/* Accessible toggle: visible On/Off label */
-.switch-state { vertical-align: middle; margin-left: 4px; font-size: 13px; color: var(--pb-muted, #5f6f66); }
-.toggle-switch:focus-visible { outline: 2px solid #1565C0; outline-offset: 2px; }
-
-/* Responsive dashboard tweaks */
-@media (max-width: 768px) {
-    .kpi-value { font-size: 22px; }
-    .dashboard-section-content table { font-size: 0.9em; }
-    .dash-status-col, .dash-debug { max-width: 100%; }
 }
 </style>
 """
@@ -5244,15 +4868,15 @@ def get_charts_css():
     text = """
 <style>
 .charts-menu {
-    background-color: var(--pb-surface, #ffffff);
+tabindex="0"  <!-- Make the menu focusable -->
+    background-color: #ffffff;
     overflow-x: auto; /* Enable horizontal scrolling */
     white-space: nowrap; /* Prevent menu items from wrapping */
     display: flex;
     align-items: center;
-    gap: 4px;
-    margin-bottom: 10px;
-    border-bottom: 1px solid var(--pb-line, #dde3df);
-    padding: 8px 6px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid #ddd;
+    padding: 4px 0;
     -webkit-overflow-scrolling: touch; /* Smooth scrolling on iOS */
     scrollbar-width: thin; /* Firefox */
     scrollbar-color: #4CAF50 #f0f0f0; /* Firefox */
@@ -5260,8 +4884,6 @@ def get_charts_css():
 
 .charts-menu h3 {
     margin: 0 10px;
-    font-size: 15px;
-    font-weight: 600;
     flex-shrink: 0; /* Prevent shrinking */
     white-space: nowrap; /* Prevent text wrapping */
 }
@@ -5269,25 +4891,23 @@ def get_charts_css():
 .charts-menu a {
     color: #333;
     text-align: center;
-    padding: 6px 14px;
+    padding: 4px 12px;
     text-decoration: none;
     font-size: 14px;
-    border-radius: 999px;
-    border: 1px solid transparent;
+    border-radius: 4px;
+    margin: 0 2px;
     flex-shrink: 0; /* Prevent items from shrinking */
     white-space: nowrap;
     display: inline-block;
-    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .charts-menu a:hover {
     background-color: #f0f0f0;
-    border-color: var(--pb-line, #dde3df);
-    color: #2E7D32;
+    color: #4CAF50;
 }
 
 .charts-menu a.active {
-    background-color: #2E7D32;
+    background-color: #4CAF50;
     color: white;
 }
 
@@ -5303,18 +4923,17 @@ body.dark-mode .charts-menu h3 {
 }
 
 body.dark-mode .charts-menu a {
-    color: #e0e0e0;
+    color: white;
 }
 
 body.dark-mode .charts-menu a:hover {
     background-color: #2c652f;
-    border-color: #333;
     color: white;
 }
 
 body.dark-mode .charts-menu a.active {
     background-color: #4CAF50;
-    color: #0d0d0d;
+    color: white;
 }
 </style>
 <script>
@@ -5341,18 +4960,12 @@ def get_log_css():
 <style>
 .log-menu {
     background-color: #ffffff;
-    overflow-x: auto;
-    white-space: nowrap;
-    -webkit-overflow-scrolling: touch;
+    overflow: hidden;
     display: flex;
     align-items: center;
     margin-bottom: 6px;
     border-bottom: 1px solid #ddd;
     padding: 4px 0;
-}
-
-.log-menu a {
-    flex-shrink: 0;
 }
 
 .log-menu a {
@@ -5398,7 +5011,6 @@ body.dark-mode .log-menu a.active {
 /* Log search container styles */
 .log-search-container {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     margin-bottom: 10px;
     padding: 8px;
@@ -6755,6 +6367,16 @@ def get_plan_css():
         color: #FFFFFF !important;
     }
 
+    /* Keep the plan table's header row in view while scrolling (#6444). The menu bar is
+       position: fixed, so the header sticks just below it: --plan-sticky-top is set from the
+       menu bar's measured height by updatePlanStickyTop(). The z-index lifts the header over
+       the row cells (z-index 1) but keeps it under an open override dropdown's cell (2000). */
+    .plan-table th {
+        position: sticky;
+        top: var(--plan-sticky-top, 65px);
+        z-index: 10;
+    }
+
     /* Timestamp styling for dark mode */
     body.dark-mode #planTimestamp {
         color: #aaaaaa;
@@ -7012,6 +6634,16 @@ def get_plan_css():
     </style>
 
     <script>
+    // Stick the plan table header directly under the fixed menu bar, whatever height it renders at
+    function updatePlanStickyTop() {
+        const menu = document.querySelector('.menu-bar');
+        const height = menu ? Math.ceil(menu.getBoundingClientRect().height) : 0;
+        document.documentElement.style.setProperty('--plan-sticky-top', height + 'px');
+    }
+    updatePlanStickyTop();
+    window.addEventListener('load', updatePlanStickyTop);
+    window.addEventListener('resize', updatePlanStickyTop);
+
     // Function to darken a hex color for dark mode
     function darkenColor(hex, factor = 0.4) {
         // Remove # if present
@@ -7582,7 +7214,8 @@ def get_plan_renderer_js():
             // the History/Yesterday views publish their own copy alongside their own rows.
             const reasonTemplates = jsonData.reason_templates;
 
-            let html = '<table>';
+            // plan-table scopes the sticky header rule in get_plan_css() to this table only
+            let html = '<table class="plan-table">';
             const cellStyle = 'style="padding: 4px;"';
 
             // Short explanations for each plan-table column header, condensed from the full
@@ -7653,7 +7286,7 @@ def get_plan_renderer_js():
                 html += th('co2_total', 'CO2 kg');
             }
             if (showHistoryLinks) {
-                html += '<th class="plan-debug-col"><b>Debug</b></th>';
+                html += '<th><b>Debug</b></th>';
             }
             html += '</tr>';
 
@@ -7702,7 +7335,7 @@ def get_plan_renderer_js():
                     html += `<td id=import data-minute="${row.slot_minute}" data-rate="${row.import_rate}" style="padding:0;">`;
                     html += `<div style="display:flex;">`;
                     html += `<div style="flex:1;padding:4px;background-color:${row.rate_color_import || '#FFFFFF'};" title="${houseTitle}">${importText}</div>`;
-                    html += `<div class="plan-car-rate" style="flex:1;padding:4px;background-color:${row.car_rate_color || '#FFFFFF'};" title="${carTitle}">${row.car_rate.toFixed(2)}</div>`;
+                    html += `<div style="flex:1;padding:4px;background-color:${row.car_rate_color || '#FFFFFF'};" title="${carTitle}">${row.car_rate.toFixed(2)}</div>`;
                     html += `</div></td>`;
                 } else {
                     html += `<td id=import ${cellStyle} bgcolor=${row.rate_color_import || '#FFFFFF'}>${importText}</td>`;
@@ -7877,9 +7510,9 @@ def get_plan_renderer_js():
                     if (snap) {
                         const snapWhen = new Date(snap.timestamp);
                         const snapLabel = isNaN(snapWhen.getTime()) ? snap.id : snapWhen.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-                        html += `<td class="plan-debug-col" bgcolor=#FFFFFF><a href="./debug_history_download?id=${encodeURIComponent(snap.id)}">&#8681; ${snapLabel}</a></td>`;
+                        html += `<td bgcolor=#FFFFFF><a href="./debug_history_download?id=${encodeURIComponent(snap.id)}">&#8681; ${snapLabel}</a></td>`;
                     } else {
-                        html += '<td class="plan-debug-col" bgcolor=#FFFFFF></td>';
+                        html += '<td bgcolor=#FFFFFF></td>';
                     }
                 }
 
@@ -7946,7 +7579,7 @@ def get_plan_renderer_js():
 
                 // Empty cell for the Debug history column
                 if (showHistoryLinks) {
-                    html += '<td class="plan-debug-col"></td>';
+                    html += '<td></td>';
                 }
 
                 html += '</tr>';
@@ -8807,12 +8440,12 @@ def get_plan_renderer_js():
     return text
 
 
-def get_header_html(title, calculating, default_page, arg_errors, THIS_VERSION, battery_status_icon, refresh=0, codemirror=False, chat_enabled=False):
+def get_header_html(title, calculating, default_page, arg_errors, THIS_VERSION, battery_status_icon, refresh=0, codemirror=False, chat_enabled=False, plugin_pages=None):
     """
     Return the HTML header for a page
     """
 
-    text = '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{}</title>'.format(title)
+    text = '<!doctype html><html><head><meta charset="utf-8"><title>{}</title>'.format(title)
     text += '<link rel="icon" type="image/svg+xml" href="./images/bat_logo.svg">'
     text += '<link rel="icon" type="image/png" href="./images/bat_logo_light.png">'
 
@@ -8849,21 +8482,6 @@ if (getDarkModePreference()) {
 <link href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
 <style>
-    :root {
-        --pb-brand: #2E7D32;
-        --pb-brand-strong: #1f6b27;
-        --pb-line: #dde3df;
-        --pb-text: #1f2933;
-        --pb-muted: #5f6f66;
-        --pb-surface: #ffffff;
-    }
-    html.dark-mode, body.dark-mode {
-        --pb-brand: #4CAF50;
-        --pb-line: #333333;
-        --pb-text: #e0e0e0;
-        --pb-muted: #9fb0a6;
-        --pb-surface: #1e1e1e;
-    }
     body, html {
         margin: 0;
         padding: 0;
@@ -8885,16 +8503,18 @@ if (getDarkModePreference()) {
         color: #e0e0e0;
     }
     h1 {
-        color: var(--pb-brand);
+        color: #4CAF50;
     }
     h2 {
-        color: var(--pb-brand);
+        color: #4CAF50;
         display: inline
+    }
+    p {
+        white-space: nowrap;
     }
     table {
         padding: 1px;
-        border: 1px solid var(--pb-line);
-        border-radius: 8px;
+        border: 2px solid green;
         border-spacing: 2px;
         background-clip: padding-box;
     }
@@ -8905,7 +8525,7 @@ if (getDarkModePreference()) {
         vertical-align: top;
     }
     th {
-        background-color: var(--pb-brand);
+        background-color: #4CAF50;
         color: white;
     }
     .default, .cfg_default {
@@ -9084,10 +8704,14 @@ if (getDarkModePreference()) {
 
     .menu-bar {
         background-color: #ffffff;
+        overflow-x: auto; /* Enable horizontal scrolling */
+        white-space: nowrap; /* Prevent menu items from wrapping */
         display: flex;
         align-items: center;
-        min-height: 56px; /* Material top app bar height */
         border-bottom: 1px solid #ddd;
+        -webkit-overflow-scrolling: touch; /* Smooth scrolling on iOS */
+        scrollbar-width: thin; /* Firefox */
+        scrollbar-color: #4CAF50 #f0f0f0; /* Firefox */
         position: fixed; /* Change from sticky to fixed */
         top: 0; /* Stick to the top */
         left: 0; /* Ensure it starts from the left edge */
@@ -9102,55 +8726,51 @@ if (getDarkModePreference()) {
         padding-top: 65px; /* Increased padding to account for the fixed menu height */
     }
 
-    /* Global mobile responsiveness: applies to every page via the shared header */
-    @media (max-width: 768px) {
-        body {
-            margin: 4px;
-            padding-top: 56px; /* Menu bar is more compact on mobile */
-            -webkit-text-size-adjust: 100%;
-        }
-        h1 {
-            font-size: 24px;
-        }
-        h2 {
-            font-size: 20px;
-        }
-        /* Wide tables scroll horizontally within their own box instead of
-           forcing the whole page to overflow sideways */
-        table {
-            display: block;
-            width: fit-content;
-            max-width: 100%;
-            overflow-x: auto;
-            -webkit-overflow-scrolling: touch;
-        }
-        input[type="text"],
-        input[type="search"],
-        input[type="number"],
-        select,
-        textarea {
-            max-width: 100%;
-            box-sizing: border-box;
-        }
-        /* Reclaim horizontal room in the plan table: it is the widest thing
-           Predbat renders and on a phone every pixel of padding costs a
-           column of sideways scrolling */
-        table th,
-        table td {
-            padding: 2px 4px;
-        }
-        /* The car-rate half of the import cell and the debug-history column
-           are desktop conveniences; drop them so the plan fits the screen */
-        .plan-car-rate,
-        .plan-debug-col {
-            display: none;
-        }
-    }
-
     .battery-wrapper {
         display: flex;
         align-items: center;
         margin-left: 10px;
+    }
+
+    /* Flying bat animation */
+    @keyframes flyAcross {
+        0% {
+            left: 10px;
+            top: 30px;
+            transform: translateY(0) scale(1.5);
+        }
+        25% {
+            left: 25%;
+            top: 65%;
+            transform: translateY(0) scale(2.0) rotate(45deg);
+        }
+        50% {
+            left: 50%;
+            top: 30px;
+            transform: translateY(0) scale(1.5) rotate(-45deg);
+        }
+        75% {
+            left: 75%;
+            top: 65%;
+            transform: translateY(0) scale(2.0) rotate(45deg);
+        }
+        100% {
+            left: 100%;
+            top: 30px;
+            transform: translateY(0) scale(1.5);
+        }
+    }
+
+    .flying-bat {
+        position: fixed;
+        z-index: 9999;
+        width: 60px;
+        height: 60px;
+        background-size: contain;
+        background-repeat: no-repeat;
+        background-position: center;
+        pointer-events: none;
+        animation: flyAcross 3s linear forwards;
     }
 
 </style>
@@ -9168,6 +8788,16 @@ function applyDarkMode() {
     else {
         document.body.classList.remove('dark-mode');
         document.documentElement.classList.remove('dark-mode');
+    }
+
+    // Update logo image source based on dark mode
+    const logoImage = document.getElementById('logo-image');
+    if (logoImage) {
+        if (darkModeEnabled) {
+            logoImage.src = logoImage.getAttribute('data-dark-src');
+        } else {
+            logoImage.src = logoImage.getAttribute('data-light-src');
+        }
     }
 };
 
@@ -9192,6 +8822,31 @@ function toggleDarkMode() {
     localStorage.setItem('darkMode', isDarkMode);
     // Force reload to apply dark mode styles
     location.reload();
+}
+
+function flyBat() {
+    // Remove any existing flying bats
+    document.querySelectorAll('.flying-bat').forEach(bat => bat.remove());
+
+    // Create a new bat element
+    const bat = document.createElement('div');
+    bat.className = 'flying-bat';
+
+    // Get the appropriate bat image based on dark/light mode
+    const isDarkMode = document.body.classList.contains('dark-mode');
+    const batImage = isDarkMode
+        ? './images/bat_logo_dark.png'
+        : './images/bat_logo_light.png';
+
+    bat.style.backgroundImage = `url('${batImage}')`;
+
+    // Add to document
+    document.body.appendChild(bat);
+
+    // Remove after animation completes
+    setTimeout(() => {
+        bat.remove();
+    }, 4100);  // Slightly longer than the animation duration
 }
 
 function restartPredbat() {
@@ -9245,11 +8900,6 @@ function toggleSwitch(element, fieldName) {
     const isActive = element.classList.contains('active');
     const newValue = isActive ? 'on' : 'off';
 
-    // Keep the accessible state and the visible On/Off label in sync
-    element.setAttribute('aria-checked', isActive ? 'true' : 'false');
-    const stateLabel = element.parentElement ? element.parentElement.querySelector('.switch-state') : null;
-    if (stateLabel) { stateLabel.textContent = isActive ? 'On' : 'Off'; }
-
     // Find the associated form and hidden input
     const form = element.closest('form');
     if (form) {
@@ -9299,19 +8949,31 @@ function toggleSwitch(element, fieldName) {
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.9/addon/lint/lint.min.css">
     </head>"""
     text += "</head><body>"
-    text += get_menu_html(calculating, default_page, arg_errors, THIS_VERSION, battery_status_icon, chat_enabled)
+    text += get_menu_html(calculating, default_page, arg_errors, THIS_VERSION, battery_status_icon, chat_enabled, plugin_pages)
     return text
 
 
-def get_menu_html(calculating, default_page, arg_errors, THIS_VERSION, battery_status_icon, chat_enabled=False):
+def get_menu_html(calculating, default_page, arg_errors, THIS_VERSION, battery_status_icon, chat_enabled=False, plugin_pages=None):
     """
     Return the Predbat Menu page as HTML
     """
     text = ""
+    plugin_links = ""
+    for page in plugin_pages or []:
+        page_title = html.escape(str(page.get("title", "")), quote=True)
+        page_path = html.escape(str(page.get("path", "")), quote=True)
+        page_icon = page.get("icon")
+        icon_html = ""
+        if page_icon and str(page_icon).replace("-", "").isalnum():
+            icon_html = '<span class="mdi mdi-' + html.escape(str(page_icon), quote=True) + '" aria-hidden="true" style="margin-right: 8px;"></span>'
+        plugin_links += '<a href="./' + page_path.lstrip("/") + '">' + icon_html + page_title + "</a>\n"
+    plugin_menu = ""
+    if plugin_links:
+        plugin_menu = '<div class="menu-dropdown"><button class="menu-dropdown-toggle" type="button" data-menu="plugins-menu" onclick="toggleMenuDropdown(event, \'plugins-menu\')">Plugins &#9662;</button></div>'
     # Check if there are configuration errors
     config_warning = ""
     if arg_errors:
-        config_warning = '<span class="nav-warn" title="apps.yaml has configuration errors" aria-label="configuration errors">&#9888;</span>'
+        config_warning = '<span style="color: #ffcc00; margin-left: 5px;">&#9888;</span>'
 
     # Define status icon based on calculating state
     status_icon = ""
@@ -9325,10 +8987,14 @@ def get_menu_html(calculating, default_page, arg_errors, THIS_VERSION, battery_s
 <style>
 .menu-bar {
 background-color: #ffffff;
+overflow-x: auto; /* Enable horizontal scrolling */
+white-space: nowrap; /* Prevent menu items from wrapping */
 display: flex;
 align-items: center;
-min-height: 56px; /* Material top app bar height */
 border-bottom: 1px solid #ddd;
+-webkit-overflow-scrolling: touch; /* Smooth scrolling on iOS */
+scrollbar-width: thin; /* Firefox */
+scrollbar-color: #4CAF50 #f0f0f0; /* Firefox */
 position: fixed; /* Change from sticky to fixed */
 top: 0; /* Stick to the top */
 left: 0; /* Ensure it starts from the left edge */
@@ -9338,77 +9004,29 @@ z-index: 1000; /* Ensure it's above other content */
 box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1); /* Add subtle shadow for visual separation */
 }
 
-/* Add padding to body to prevent content from hiding under fixed header.
-   syncMenuOffset() adjusts this to the real menu height once the page loads. */
+/* Add padding to body to prevent content from hiding under fixed header */
 body {
 padding-top: 65px; /* Increased padding to account for the fixed menu height */
 }
 
-/* Hamburger button, only shown on small screens where the links live in a drawer */
-.nav-toggle {
-display: none;
+.menu-bar .logo {
+display: flex;
 align-items: center;
-justify-content: center;
-width: 44px;
-height: 44px;
-margin-left: 4px;
-border: none;
-border-radius: 50%;
-background: transparent;
-color: #333;
+padding: 0 16px;
+min-width: fit-content; /* Prevent logo from shrinking */
+}
+
+.menu-bar .logo img {
+height: 40px;
+margin-right: 10px;
+}
+
+.menu-bar .logo-text {
 font-size: 24px;
-cursor: pointer;
-flex-shrink: 0;
-}
-.nav-toggle:hover { background-color: #f0f0f0; }
-
-.menu-bar .nav-status {
-display: flex;
-align-items: center;
-padding: 0 4px;
-min-width: fit-content; /* Prevent status icons from shrinking */
-}
-
-/* Row of page links shown in the bar */
-.nav-links {
-display: flex;
-align-items: center;
-flex-wrap: wrap;
-flex: 1 1 auto;
-min-width: 0;
-}
-
-/* Secondary links: inline on desktop, hidden on small screens (they live in the drawer instead) */
-.nav-extra { display: contents; }
-
-/* Drop-down drawer holding the secondary links on small screens; opened via the hamburger */
-.nav-drawer {
-display: none;
-position: absolute;
-top: 100%;
-left: 0;
-right: 0;
-flex-direction: column;
-flex-wrap: nowrap; /* A single scrolling column; never wrap into side-by-side columns */
-align-items: stretch;
-background-color: #ffffff;
-border-bottom: 1px solid #ddd;
-box-shadow: 0 8px 16px rgba(0, 0, 0, 0.2);
-max-height: calc(100vh - 56px);
-overflow-y: auto;
-}
-.nav-drawer a { padding: 14px 20px; font-size: 16px; text-align: left; }
-.nav-drawer .nav-sub { padding-left: 36px; }
-.nav-drawer-heading {
-padding: 12px 20px 4px;
-font-size: 13px;
 font-weight: bold;
-text-transform: uppercase;
-letter-spacing: 0.06em;
-color: #777;
+color: #333;
+white-space: nowrap;
 }
-body.dark-mode .nav-drawer { background-color: #1e1e1e; border-color: #333; }
-body.dark-mode .nav-drawer-heading { color: #999; }
 
 .menu-bar a {
 color: #333;
@@ -9434,44 +9052,6 @@ background-color: #4CAF50;
 color: white;
 }
 
-.nav-more { flex-shrink: 0; }
-.nav-more > summary {
-list-style: none;
-cursor: pointer;
-color: #333;
-padding: 14px 16px;
-font-size: 16px;
-display: flex;
-align-items: center;
-white-space: nowrap;
-}
-.nav-more > summary::-webkit-details-marker { display: none; }
-.nav-more > summary:hover { background-color: #f0f0f0; color: #4CAF50; }
-.nav-more[open] > summary { background-color: #f0f0f0; }
-.nav-more:has(a.active) > summary { color: #2E7D32; font-weight: bold; }
-.nav-more-menu {
-/* Positioned relative to the fixed .menu-bar, so it always opens just below the bar */
-position: absolute;
-top: 100%;
-right: 8px;
-min-width: 190px;
-max-width: calc(100vw - 16px);
-background: var(--pb-surface, #fff);
-border: 1px solid var(--pb-line, #ddd);
-border-radius: 8px;
-box-shadow: 0 6px 18px rgba(0,0,0,0.15);
-display: flex;
-flex-direction: column;
-padding: 6px;
-z-index: 1100;
-}
-.nav-more-menu a { padding: 10px 12px; border-radius: 6px; font-size: 15px; }
-.nav-warn { color: #b58900; margin-left: 5px; }
-body.dark-mode .nav-more > summary { color: #e0e0e0; }
-body.dark-mode .nav-more > summary:hover,
-body.dark-mode .nav-more[open] > summary { background-color: #333; color: #e0e0e0; }
-body.dark-mode .nav-more-menu { background: #1e1e1e; border-color: #444; }
-
 .dark-mode-toggle {
 margin-left: auto;
 padding: 14px 16px;
@@ -9496,6 +9076,15 @@ background-color: #e0e0e0;
 body.dark-mode .menu-bar {
 background-color: #1e1e1e;
 border-bottom: 1px solid #333;
+scrollbar-color: #4CAF50 #333; /* Firefox */
+}
+
+body.dark-mode .menu-bar::-webkit-scrollbar-track {
+background: #333;
+}
+
+body.dark-mode .menu-bar .logo-text {
+color: white;
 }
 
 body.dark-mode .menu-bar a {
@@ -9520,68 +9109,14 @@ body.dark-mode .idle-icon {
 color: #6CFF72 !important;
 }
 
-/* !important needed to beat the global 'body.dark-mode button' restart-button rule */
 body.dark-mode .dark-mode-toggle button {
-background-color: #444 !important;
-color: #e0e0e0 !important;
+background-color: #444;
+color: #e0e0e0;
 border-color: #555;
 }
 
 body.dark-mode .dark-mode-toggle button:hover {
-background-color: #666 !important;
-}
-
-/* Icon shown in place of the button text on small screens */
-.dark-mode-toggle .dm-icon { display: none; }
-
-/* !important needed to beat the global 'body.dark-mode button' restart-button rule */
-body.dark-mode .nav-toggle { color: #e0e0e0 !important; background: transparent !important; }
-body.dark-mode .nav-toggle:hover { background-color: #333 !important; }
-
-/* Material-style single-row app bar for phones/small tablets:
-   only the primary links (Dash/Plan/Log) stay in the bar,
-   everything else collapses into a drawer behind the hamburger button */
-@media (max-width: 768px) {
-.nav-toggle { display: flex; }
-.menu-bar .nav-status { padding: 0 2px; }
-.nav-links a { padding: 12px 10px; font-size: 15px; }
-.nav-extra { display: none; }
-.nav-drawer.open { display: flex; }
-
-.dark-mode-toggle { padding: 6px 8px; }
-.dark-mode-toggle .version-label { display: none; }
-.dark-mode-toggle .dm-label { display: none; }
-.dark-mode-toggle .dm-icon { display: inline; font-size: 20px; line-height: 1; }
-.dark-mode-toggle button {
-padding: 0;
-width: 40px;
-height: 40px;
-border: none;
-border-radius: 50%;
-background: transparent;
-display: flex;
-align-items: center;
-justify-content: center;
-}
-body.dark-mode .dark-mode-toggle button { background: transparent !important; }
-}
-
-/* Fork divergence: upstream renders a bat logo <img> inside .menu-bar and a
-   .flying-bat easter egg. Both are removed here because the image ships at
-   370x184 and, unconstrained, breaks this fork's compact single-row mobile
-   app bar. Keep this rule so a future upstream merge that reintroduces the
-   markup without its CSS cannot regress the phone layout again. */
-.menu-bar .logo,
-.flying-bat { display: none; }
-
-/* Very narrow phones: squeeze the bar further so it stays a single row */
-@media (max-width: 360px) {
-.nav-toggle { width: 40px; margin-left: 0; }
-.nav-links a { padding: 12px 6px; font-size: 14px; }
-/* !important to beat the inline margins on the status icon */
-.nav-status #status-icon .mdi { margin-left: 4px !important; margin-right: 4px !important; }
-.battery-wrapper { margin-left: 4px; }
-.dark-mode-toggle { padding: 4px 4px; }
+background-color: #666;
 }
 
 /* Advanced sub-menu. The popup is a sibling of the menu bar, not a child, and is position: fixed and
@@ -9685,8 +9220,13 @@ border-color: #333;
 </style>
 
 <script>
-// Viewport meta is now server-rendered in the document head (see get_header_html),
-// so no runtime injection is needed here.
+// Add viewport meta tag if it doesn't exist
+if (!document.querySelector('meta[name="viewport"]')) {
+const meta = document.createElement('meta');
+meta.name = 'viewport';
+meta.content = 'width=device-width, initial-scale=1, maximum-scale=1';
+document.head.appendChild(meta);
+}
 
 // Store the active menu item in session storage
 function storeActiveMenuItem(path) {
@@ -9835,36 +9375,20 @@ if (!activeFound && menuLinks.length > 0) {
     storeActiveMenuItem(new URL(defaultLink.href).pathname);
 }
 
-}
+// A page inside a sub-menu lights up the sub-menu's toggle too - its own link is hidden until opened
+document.querySelectorAll('.menu-dropdown-toggle[data-menu]').forEach(toggle => {
+    const content = document.getElementById(toggle.dataset.menu);
+    toggle.classList.toggle('active', !!(content && content.querySelector('a.active')));
+});
 
-// Open/close the navigation drawer (small screens)
-function toggleNavDrawer() {
-const drawer = document.getElementById('nav-drawer');
-const button = document.querySelector('.nav-toggle');
-if (drawer) {
-    const open = drawer.classList.toggle('open');
-    if (button) {
-        button.setAttribute('aria-expanded', open ? 'true' : 'false');
-    }
-}
-}
-
-function closeNavDrawer() {
-const drawer = document.getElementById('nav-drawer');
-const button = document.querySelector('.nav-toggle');
-if (drawer) {
-    drawer.classList.remove('open');
-}
-if (button) {
-    button.setAttribute('aria-expanded', 'false');
-}
-}
-
-// Keep the body padding in sync with the real height of the fixed menu bar
-function syncMenuOffset() {
-const menuBar = document.querySelector('.menu-bar');
-if (menuBar) {
-    document.body.style.paddingTop = (menuBar.offsetHeight + 8) + 'px';
+// Scroll active item into view (a sub-menu page has no link in the bar, so its lit toggle stands in)
+const activeItem = document.querySelector('.menu-bar a.active, .menu-bar .menu-dropdown-toggle.active');
+if (activeItem) {
+    // Scroll with a slight offset to make it more visible
+    const menuBar = document.querySelector('.menu-bar');
+    const activeItemLeft = activeItem.offsetLeft;
+    const menuBarWidth = menuBar.clientWidth;
+    menuBar.scrollLeft = activeItemLeft - menuBarWidth / 2 + activeItem.clientWidth / 2;
 }
 }
 
@@ -9913,7 +9437,6 @@ function stopStatusUpdates() {
 // Initialise menu on page load
 document.addEventListener("DOMContentLoaded", function() {
 setActiveMenuItem();
-syncMenuOffset();
 startStatusUpdates();
 
 // For each menu item, add click handler to set it as active
@@ -9933,18 +9456,7 @@ menuLinks.forEach(link => {
 
         // Store the clicked menu item path
         storeActiveMenuItem(new URL(this.href).pathname);
-        closeNavDrawer();
     });
-});
-
-// Close the drawer when tapping outside it
-document.addEventListener('click', function(e) {
-    const drawer = document.getElementById('nav-drawer');
-    const button = document.querySelector('.nav-toggle');
-    if (drawer && drawer.classList.contains('open') &&
-        !drawer.contains(e.target) && (!button || !button.contains(e.target))) {
-        closeNavDrawer();
-    }
 });
 });
 
@@ -9956,19 +9468,33 @@ if (typeof originalOnLoad === 'function') {
     originalOnLoad();
 }
 applyDarkMode();
-// Re-measure once everything (fonts, icons) has loaded as the bar height can change
-syncMenuOffset();
 };
 
-// Re-measure the menu height when the window resizes, as wrapping can change it
+// Handle window resize without losing active menu item
 window.addEventListener('resize', function() {
-setTimeout(syncMenuOffset, 100);
+// Don't reload the page, just make sure the active menu item is visible
+setTimeout(function() {
+    const activeItem = document.querySelector('.menu-bar a.active, .menu-bar .menu-dropdown-toggle.active');
+    if (activeItem) {
+        const menuBar = document.querySelector('.menu-bar');
+        const activeItemLeft = activeItem.offsetLeft;
+        const menuBarWidth = menuBar.clientWidth;
+        menuBar.scrollLeft = activeItemLeft - menuBarWidth / 2 + activeItem.clientWidth / 2;
+    }
+}, 100);
 });
 </script>
 
 <div class="menu-bar">
-<button class="nav-toggle" onclick="toggleNavDrawer()" aria-label="Open navigation menu" aria-expanded="false" aria-controls="nav-drawer">&#9776;</button>
-<div class="nav-status">
+<div class="logo">
+    <img id="logo-image"
+            src="./images/bat_logo_light.png"
+            data-light-src="./images/bat_logo_light.png"
+            data-dark-src="./images/bat_logo_dark.png"
+            alt="Predbat Logo"
+            onclick="flyBat()"
+            style="cursor: pointer;"
+    >
     <span id="status-icon">"""
         + status_icon
         + """</span>
@@ -9978,64 +9504,54 @@ setTimeout(syncMenuOffset, 100);
         + """
     </div>
 </div>
-<nav class="nav-links">
 <a href='./dash'>Dash</a>
 <a href='./metrics_dashboard'>Metrics</a>
 <a href='./plan'>Plan</a>
-<a href='./log'>Log</a>
-<span class="nav-extra">
 <a href='./charts'>Charts</a>
 <a href='./entity'>Entities</a>
 <a href='./compare'>Compare</a>
 <a href='./annual'>WhatIf</a>
 """
         + ("<a href='./chat'>Chat</a>\n" if chat_enabled else "")
-        + """<a href='./config'>Config</a>
-<details class="nav-more">
-<summary>Advanced &#9662;"""
+        + """<a href='./log'>Log</a>
+"""
+        + plugin_menu
+        + """
+<div class="menu-dropdown">
+<button class="menu-dropdown-toggle" type="button" data-menu="settings-menu" onclick="toggleMenuDropdown(event, 'settings-menu')">Settings"""
         + config_warning
-        + """</summary>
-<div class="nav-more-menu">
-<a href='./entity'>Entities</a>
-<a href='./apps'>Apps</a>
-<a href='./discovery'>Discovery</a>
-<a href='./apps_editor'>Editor</a>
+        + """ &#9662;</button>
+</div>
+<div class="menu-dropdown">
+<button class="menu-dropdown-toggle" type="button" data-menu="advanced-menu" onclick="toggleMenuDropdown(event, 'advanced-menu')">Advanced &#9662;</button>
+</div>
+<a href='https://springfall2008.github.io/batpred/'>Docs</a>
+<a href='./ui/'>Try the new interface</a>
+<div class="dark-mode-toggle">
+    """
+        + THIS_VERSION
+        + """
+    <button onclick="toggleDarkMode()">Toggle Dark Mode</button>
+</div>
+</div>
+<!-- Sub-menu popups sit outside .menu-bar on purpose: WebKit clips a position: fixed child of the fixed, scrolling bar -->
+<div class="menu-dropdown-content" id="plugins-menu">
+"""
+        + plugin_links
+        + """</div>
+<div class="menu-dropdown-content" id="settings-menu">
+<a href='./apps'>Apps"""
+        + config_warning
+        + """</a>
+<a href='./config'>Config</a>
 <a href='./components'>Components</a>
+<a href='./apps_editor'>Editor</a>
+</div>
+<div class="menu-dropdown-content" id="advanced-menu">
+<a href='./discovery'>Discovery</a>
 <a href='./browse'>Browse</a>
 <a href='./internals'>Internals</a>
 <a href='./kraken_key'>Kraken API Key</a>
-<a href='./metrics_dashboard'>Metrics</a>
-<a href='https://springfall2008.github.io/batpred/'>Docs</a>
-</div>
-</details>
-</span>
-</nav>
-<nav class="nav-drawer" id="nav-drawer">
-<a href='./charts'>Charts</a>
-<a href='./compare'>Compare</a>
-<a href='./annual'>WhatIf</a>
-"""
-        + ("<a href='./chat'>Chat</a>\n" if chat_enabled else "")
-        + """<a href='./config'>Config</a>
-<div class="nav-drawer-heading">Advanced"""
-        + config_warning
-        + """</div>
-<a class="nav-sub" href='./entity'>Entities</a>
-<a class="nav-sub" href='./apps'>Apps</a>
-<a class="nav-sub" href='./apps_editor'>Editor</a>
-<a class="nav-sub" href='./components'>Components</a>
-<a class="nav-sub" href='./browse'>Browse</a>
-<a class="nav-sub" href='./internals'>Internals</a>
-<a class="nav-sub" href='./kraken_key'>Kraken API Key</a>
-<a class="nav-sub" href='./metrics_dashboard'>Metrics</a>
-<a class="nav-sub" href='https://springfall2008.github.io/batpred/'>Docs</a>
-</nav>
-<div class="dark-mode-toggle">
-    <span class="version-label">"""
-        + THIS_VERSION
-        + """</span>
-    <button onclick="toggleDarkMode()" aria-label="Toggle dark mode"><span class="dm-label">Toggle Dark Mode</span><span class="dm-icon mdi mdi-theme-light-dark" aria-hidden="true"></span></button>
-</div>
 </div>
 """
     )

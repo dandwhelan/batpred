@@ -86,6 +86,7 @@ def run_test_web_if(my_predbat):
             ("GET", "/entity"),
             ("POST", "/entity"),
             ("POST", "/config"),
+            ("POST", "/api/config"),
             ("GET", "/dash"),
             ("POST", "/dash"),
             ("GET", "/components"),
@@ -112,23 +113,28 @@ def run_test_web_if(my_predbat):
             ("POST", "/inverter_refresh"),
             ("GET", "/api/state"),
             ("GET", "/api/ping"),
+            ("GET", "/api/apps_schema"),
+            ("GET", "/api/apps_yaml"),
+            ("POST", "/api/apps_yaml"),
             ("POST", "/api/state"),
             ("POST", "/api/service"),
             ("GET", "/api/log"),
             ("GET", "/api/entities"),
+            ("GET", "/api/config"),
+            ("GET", "/api/components"),
+            ("GET", "/api/browse"),
             ("POST", "/api/login"),
             ("GET", "/browse"),
             ("GET", "/download"),
             ("GET", "/internals"),
             ("GET", "/api/internals"),
+            ("GET", "/api/internals/threads"),
             ("GET", "/api/internals/download"),
             ("GET", "/api/status"),
             ("GET", "/metrics"),
             ("GET", "/metrics/json"),
             ("GET", "/metrics_dashboard"),
             ("GET", "/dash_content"),
-            ("GET", "/dash_entities"),
-            ("GET", "/api/dash_states"),
             ("GET", "/api/plan_data"),
             ("GET", "/api/dispatch_status"),
             ("GET", "/api/plan_archive"),
@@ -146,7 +152,7 @@ def run_test_web_if(my_predbat):
             ("POST", "/annual_delete"),
         ]
 
-        # The list above is hand-written, and used to drift: /dash_entities, /api/plan_data and
+        # The list above is hand-written, and used to drift: /api/plan_data and
         # four annual routes were registered in web.py with nothing ever requesting them. Compare it
         # against what web.py actually registers so a new route cannot be added without a test.
         registered = set(re.findall(r'router\.add_(get|post)\("([^"]+)"', open(os.path.join(original_dir, "..", "apps", "predbat", "web.py")).read()))
@@ -198,6 +204,27 @@ def run_test_web_if(my_predbat):
             ("POST", "/chat/rename"),
             ("POST", "/chat/send"),
             ("POST", "/chat/status"),
+            ("POST", "/chat/system-context"),
+            # Upstream's modern web interface and its JSON APIs (v10.0.0). Upstream's own sweep does not
+            # request them either; left out here rather than guessed at. /api/restart would restart the
+            # test's own server, and the {variant}/{filename} routes need a real path segment.
+            ("GET", "/api/chart_data"),
+            ("GET", "/api/compare"),
+            ("GET", "/api/components/discovery"),
+            ("GET", "/api/discovery"),
+            ("GET", "/api/house"),
+            ("GET", "/api/house/image/{variant}"),
+            ("GET", "/api/plugin_page"),
+            ("GET", "/api/power_flow"),
+            ("GET", "/api/theme"),
+            ("GET", "/overview"),
+            ("GET", "/ui"),
+            ("GET", "/ui/"),
+            ("GET", "/ui/plugin"),
+            ("GET", "/ui/{filename:predbat_ui[^/]*}"),
+            ("POST", "/api/dashboard_control"),
+            ("POST", "/api/restart"),
+            ("POST", "/api/theme"),
         }
         listed = set(all_endpoints)
         unlisted = registered - listed - sweep_exempt
@@ -299,6 +326,72 @@ def run_test_web_if(my_predbat):
         # Test POST endpoints
         print("\n**** Testing POST endpoints ****")
 
+        components_response = http_get(base_url + "/api/components")
+        components_data = components_response.json()
+        component_ids = {component.get("id") for component in components_data.get("components", [])}
+        if components_response.status_code != 200 or not {"db", "web"}.issubset(component_ids):
+            print("ERROR: /api/components did not return registered component status")
+            failed = 1
+
+        config_response = http_get(base_url + "/api/config")
+        config_items = config_response.json().get("items", [])
+        if config_response.status_code != 200 or not config_items or not all(item.get("entity") and item.get("description") for item in config_items):
+            print("ERROR: /api/config did not return enabled configuration entities")
+            failed = 1
+
+        browse_response = http_get(base_url + "/api/browse")
+        browse_files = {item.get("name") for item in browse_response.json().get("files", [])}
+        if browse_response.status_code != 200 or "apps.yaml" not in browse_files:
+            print("ERROR: /api/browse did not return files from the Predbat working directory")
+            failed = 1
+        if http_get(base_url + "/api/browse", params={"path": "../"}).status_code != 403:
+            print("ERROR: /api/browse allowed directory traversal")
+            failed = 1
+
+        my_predbat.set_state_wrapper("update.predbat_version", "on", attributes={"in_progress": True, "latest_version": "v99.0.0"})
+        update_status = http_get(base_url + "/api/status").json()
+        if update_status.get("updating") is not True:
+            print("ERROR: /api/status did not report an in-progress Predbat update")
+            failed = 1
+        if update_status.get("update_available") is not True or update_status.get("latest_version") != "v99.0.0":
+            print("ERROR: /api/status did not report the available Predbat update")
+            failed = 1
+        my_predbat.set_state_wrapper("update.predbat_version", "on", attributes={"in_progress": False})
+
+        print("Test apps.yaml editor API and generated schema")
+        schema_response = http_get(base_url + "/api/apps_schema")
+        schema = schema_response.json()
+        app_schema = schema.get("$defs", {}).get("predbatApp", {})
+        properties = app_schema.get("properties", {})
+        if schema_response.status_code != 200 or schema.get("required") != ["pred_bat"] or not {"module", "class", "load_today", "active", "grid_power"}.issubset(properties):
+            print("ERROR: /api/apps_schema did not combine structural, APPS_SCHEMA and CONFIG_ITEMS keys")
+            failed = 1
+        if properties.get("prefix", {}).get("default") != "predbat" or properties.get("timezone", {}).get("default") != "Europe/London":
+            print("ERROR: /api/apps_schema did not include structural defaults")
+            failed = 1
+        if properties.get("active", {}).get("default") is not False or not properties.get("load_today", {}).get("description"):
+            print("ERROR: /api/apps_schema did not enrich settings with defaults and descriptions")
+            failed = 1
+        load_today_options = properties.get("load_today", {}).get("anyOf", [])
+        grid_power_options = properties.get("grid_power", {}).get("anyOf", [])
+        if not all(any(option.get("x-ha-entity") or option.get("items", {}).get("x-ha-entity") for option in options) for options in (load_today_options, grid_power_options)):
+            print("ERROR: /api/apps_schema did not identify Home Assistant entity fields")
+            failed = 1
+
+        yaml_response = http_get(base_url + "/api/apps_yaml")
+        yaml_data = yaml_response.json()
+        save_response = http_post(base_url + "/api/apps_yaml", json=yaml_data)
+        if yaml_response.status_code == 200 and save_response.status_code == 200 and save_response.json().get("saved"):
+            accessed_endpoints.add(("POST", "/api/apps_yaml"))
+        else:
+            print("ERROR: /api/apps_yaml could not round-trip apps.yaml")
+            failed = 1
+
+        stale_response = http_post(base_url + "/api/apps_yaml", json={"content": yaml_data.get("content", ""), "checksum": "stale"})
+        if stale_response.status_code != 409:
+            print("ERROR: /api/apps_yaml did not reject a stale editor save")
+            failed = 1
+
         # Test /compare POST
         print("Test POST /compare")
         address = base_url + "/compare"
@@ -345,6 +438,13 @@ def run_test_web_if(my_predbat):
             accessed_endpoints.add(("POST", "/config"))
         else:
             print("ERROR: Unexpected response from /config: {} - {}".format(res.status_code, res.text))
+            failed = 1
+
+        res = http_post(base_url + "/api/config", data=data)
+        if res.status_code in [200]:
+            accessed_endpoints.add(("POST", "/api/config"))
+        else:
+            print("ERROR: Unexpected response from /api/config: {} - {}".format(res.status_code, res.text))
             failed = 1
 
         # Test /dash POST

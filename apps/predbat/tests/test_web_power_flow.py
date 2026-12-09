@@ -8,11 +8,14 @@
 # pylint: disable=line-too-long
 # pylint: disable=attribute-defined-outside-init
 
+import asyncio
+import json
 import math
 import re
+from types import SimpleNamespace
 
 from config import APPS_SCHEMA
-from web import WebInterface
+from web import WebInterface, build_apps_json_schema
 
 # Where each node is drawn in the diagram's SVG, keyed by the colour of the arm that reaches it
 HOUSE_CENTRE = (300, 200)
@@ -331,6 +334,164 @@ def run_power_flow_geometry_tests(my_predbat, web):
     return failed
 
 
+def run_overview_api_tests(my_predbat, web_interface):
+    """Check the live API adds complete optional Overview data without changing flow values."""
+    failed = 0
+    print("**** Running Overview API tests ****")
+    original_args = my_predbat.args.copy()
+    original_predheat = my_predbat.predheat
+    original_values = {name: getattr(my_predbat, name) for name in ("load_minutes_now", "pv_today_now", "import_today_now", "export_today_now", "cost_today_sofar", "power_flow_updated_at")}
+    added_entities = [
+        "weather.forecast_home",
+        "weather.overview_test",
+        "weather.predheat_test",
+        "sensor.predbat_pv_today",
+        "sensor.configured_pv_forecast_today",
+        "sensor.car_status",
+        "sensor.car_soc",
+        "sensor.car_energy",
+        "sensor.ashp_power",
+        "sensor.ashp_status",
+        "sensor.ashp_energy",
+        "sensor.internal_temperature",
+    ]
+    original_entities = {name: my_predbat.ha_interface.dummy_items.get(name) for name in added_entities}
+
+    try:
+        my_predbat.args.pop("predheat", None)
+        my_predbat.args.update(
+            {
+                "weather": "weather.overview_test",
+                "pv_forecast_today": "sensor.configured_pv_forecast_today",
+                "car_charging_planned": ["sensor.car_status"],
+                "car_charging_soc": ["sensor.car_soc"],
+                "car_charging_energy": "sensor.car_energy",
+                "ashp_enable": True,
+                "ashp_power": "sensor.ashp_power",
+                "ashp_status": "sensor.ashp_status",
+                "internal_temperature": "sensor.internal_temperature",
+                "heat_energy": "sensor.ashp_energy",
+            }
+        )
+        my_predbat.ha_interface.dummy_items.update(
+            {
+                "weather.forecast_home": {"state": "cloudy", "temperature": 12.0, "temperature_unit": "C"},
+                "weather.overview_test": {"state": "sunny", "temperature": 17.5, "temperature_unit": "C"},
+                "sensor.predbat_pv_today": {"state": 12.12, "unit_of_measurement": "kWh"},
+                "sensor.configured_pv_forecast_today": {"state": 7.95, "unit_of_measurement": "kWh"},
+                "sensor.car_status": {"state": "EV Connected"},
+                "sensor.car_soc": {"state": 68, "unit_of_measurement": "%"},
+                "sensor.car_energy": {"state": 4.2, "unit_of_measurement": "kWh"},
+                "sensor.ashp_power": {"state": 1.25, "unit_of_measurement": "kW"},
+                "sensor.ashp_status": {"state": "heating"},
+                "sensor.ashp_energy": {"state": 5.6, "unit_of_measurement": "kWh"},
+                "sensor.internal_temperature": {"state": 20.4, "unit_of_measurement": "°C"},
+            }
+        )
+        my_predbat.load_minutes_now = 10.1
+        my_predbat.pv_today_now = 6.2
+        my_predbat.import_today_now = 3.3
+        my_predbat.export_today_now = 1.4
+        my_predbat.cost_today_sofar = 87.5
+
+        my_predbat.power_flow_updated_at = None
+        if json.loads(asyncio.run(web_interface.html_api_power_flow(None)).text).get("updated_at") is not None:
+            print("  ERROR: power-flow data without a completed refresh should have no timestamp")
+            failed += 1
+        my_predbat.power_flow_updated_at = 1792663200.0
+
+        response = asyncio.run(web_interface.html_api_power_flow(None))
+        data = json.loads(response.text)
+        repeated_data = json.loads(asyncio.run(web_interface.html_api_power_flow(None)).text)
+        if data.get("updated_at") != 1792663200.0 or repeated_data.get("updated_at") != data.get("updated_at"):
+            print("  ERROR: API requests must retain the timestamp of the last completed power refresh")
+            failed += 1
+        if data.get("weather") != {"state": "sunny", "temperature": 17.5, "temperature_unit": "C"}:
+            print("  ERROR: weather data was not returned from the standalone Overview weather setting: " f"{data.get('weather')!r}, configured={web_interface.get_arg('weather', default=None, indirect=False)!r}")
+            failed += 1
+        if data.get("pv_forecast_today") != 7.95:
+            print("  ERROR: today's configured PV forecast was not returned")
+            failed += 1
+        if data.get("car", {}).get("status") != "EV Connected" or data.get("car", {}).get("soc") != 68 or data.get("car", {}).get("energy_today") != 4.2:
+            print("  ERROR: EV status, state of charge or today's energy was not returned")
+            failed += 1
+        if data.get("ashp") != {"power": 1250.0, "status": "heating", "energy_today": 5.6, "internal_temperature": 20.4}:
+            print("  ERROR: the complete ASHP configuration was not returned with converted power and indoor temperature")
+            failed += 1
+        if data.get("totals") != {"load_today": 10.1, "pv_today": 6.2, "import_today": 3.3, "export_today": 1.4, "cost_today": 87.5}:
+            print("  ERROR: daily Overview totals did not match Predbat's current totals")
+            failed += 1
+
+        my_predbat.args.pop("ashp_status")
+        partial_data = json.loads(asyncio.run(web_interface.html_api_power_flow(None)).text)
+        if partial_data.get("ashp") != {"power": 1250.0, "status": None, "energy_today": 5.6, "internal_temperature": 20.4}:
+            print("  ERROR: enabled ASHP should retain available values when an optional entity is missing")
+            failed += 1
+
+        my_predbat.args.pop("ashp_enable")
+        my_predbat.args.pop("weather")
+        my_predbat.args.pop("heat_energy")
+        my_predbat.args["predheat"] = {
+            "mode": "pump",
+            "weather": "weather.predheat_test",
+            "heating_energy": "sensor.ashp_energy",
+        }
+        my_predbat.predheat = SimpleNamespace(heat_energy_today=3.25, internal_temperature={0: 19.7})
+        my_predbat.ha_interface.dummy_items["weather.predheat_test"] = {"state": "rainy", "temperature": 9.5, "temperature_unit": "C"}
+
+        predheat_data = json.loads(asyncio.run(web_interface.html_api_power_flow(None)).text)
+        if predheat_data.get("weather") != {"state": "rainy", "temperature": 9.5, "temperature_unit": "C"}:
+            print("  ERROR: Overview did not reuse the PredHeat weather entity")
+            failed += 1
+        if predheat_data.get("ashp") != {"power": 1250.0, "status": None, "energy_today": 3.25, "internal_temperature": 19.7}:
+            print("  ERROR: pump-mode PredHeat should enable ASHP and provide its calculated daily energy and indoor temperature")
+            failed += 1
+
+        my_predbat.args["ashp_enable"] = False
+        disabled_data = json.loads(asyncio.run(web_interface.html_api_power_flow(None)).text)
+        if disabled_data.get("ashp") is not None:
+            print("  ERROR: ASHP should be hidden when it is disabled")
+            failed += 1
+    finally:
+        my_predbat.args = original_args
+        my_predbat.predheat = original_predheat
+        for name, value in original_values.items():
+            setattr(my_predbat, name, value)
+        for entity_id, value in original_entities.items():
+            if value is None:
+                my_predbat.ha_interface.dummy_items.pop(entity_id, None)
+            else:
+                my_predbat.ha_interface.dummy_items[entity_id] = value
+
+    for name in ("car_charging_energy", "car_charging_status", "car_charging_soc", "weather", "ashp_enable", "ashp_power", "ashp_status", "internal_temperature", "heat_energy", "ashp_energy_today"):
+        if name not in APPS_SCHEMA:
+            print(f"  ERROR: {name} is missing from APPS_SCHEMA")
+            failed += 1
+
+    schema_properties = build_apps_json_schema()["$defs"]["predbatApp"]["properties"]
+    generic_description_starts = ("Predbat setting for ", "Enable or disable ", "Home Assistant entity or entities used for ")
+    for name, property_schema in schema_properties.items():
+        description = property_schema.get("description", "")
+        if len(description) < 24 or description.startswith(generic_description_starts):
+            print(f"  ERROR: {name} has an unhelpful apps.yaml schema description: {description!r}")
+            failed += 1
+
+    for name in ("car_charging_energy", "car_charging_status", "car_charging_soc", "weather", "ashp_power", "ashp_status", "internal_temperature", "heat_energy", "ashp_energy_today"):
+        encoded = json.dumps(schema_properties[name])
+        if '"x-ha-entity": true' not in encoded:
+            print(f"  ERROR: {name} is not marked for Home Assistant entity autocomplete")
+            failed += 1
+
+    predheat_properties = schema_properties["predheat"].get("properties", {})
+    for name in ("weather", "heating_energy"):
+        if not predheat_properties.get(name, {}).get("x-ha-entity"):
+            print(f"  ERROR: predheat.{name} is not marked for Home Assistant entity autocomplete")
+            failed += 1
+
+    print("**** Overview API tests completed ****")
+    return failed
+
+
 def run_web_power_flow_tests(my_predbat):
     """Car charging power input, published sensor and its arm of the power flow diagram."""
     failed = 0
@@ -500,20 +661,17 @@ def run_web_power_flow_tests(my_predbat):
         print(f"  ERROR: {entity} should not reach dashboard_index when no car charging power sensor is configured")
         failed += 1
 
-    # -------------------------------------------------------------------------    # These render-level tests were written upstream against its circle-and-arrow diagram.
-    # This fork draws an isometric house scene instead (web.py get_power_flow_diagram), so the
-    # assertions below check the same behaviour - is the car drawn, is its arm animated, which
-    # node feeds it, and what the House pill reads - against this fork's markup.
+    # -------------------------------------------------------------------------
     print("Test: the flow diagram is unchanged when no car charging power is configured")
     my_predbat.load_power = 3000
     my_predbat.car_charging_power = 0
     my_predbat.car_charging_power_configured = False
     html = web.get_power_flow_diagram()
-    if 'class="pf-car"' in html:
-        print("  ERROR: the car arm should not be drawn when no car charging power sensor is configured")
+    if ">Car<" in html:
+        print("  ERROR: the Car node should not be drawn when no car charging power sensor is configured")
         failed += 1
     if ">3000 W<" not in html:
-        print("  ERROR: the House pill should show the full load power when there is no car to subtract")
+        print("  ERROR: the House circle should show the full load power when there is no car to subtract")
         failed += 1
 
     # -------------------------------------------------------------------------
@@ -522,32 +680,36 @@ def run_web_power_flow_tests(my_predbat):
     my_predbat.car_charging_power = 2000
     my_predbat.car_charging_power_configured = True
     html = web.get_power_flow_diagram()
-    if 'class="pf-car"' not in html:
-        print("  ERROR: expected a car arm in the diagram once a car charging power sensor is configured")
+    if ">Car<" not in html:
+        print("  ERROR: expected a Car node in the diagram once a car charging power sensor is configured")
         failed += 1
     if ">2000 W<" not in html:
-        print("  ERROR: expected the car charging power to be labelled on its pill")
+        print("  ERROR: expected the car charging power to be labelled on its arrow")
         failed += 1
     if ">1000 W<" not in html:
-        print("  ERROR: expected the House pill to show the load remainder (3000 - 2000) once the car is drawn separately")
+        print("  ERROR: expected the House circle to show the load remainder (3000 - 2000) once the car is drawn separately")
         failed += 1
-    if 'class="pf-flow pf-car"' not in html:
-        print("  ERROR: expected the car arm to be animated while it is charging")
+    if "car-house-path" in html and "house-car-path" not in html:
+        print("  ERROR: the car arm should flow from the house to the car, not the other way")
+        failed += 1
+    if "animateMotion" not in html:
+        print("  ERROR: expected animated flow dots on the car arm while it is charging")
         failed += 1
 
     # -------------------------------------------------------------------------
-    print("Test: a configured but idle charger keeps its arm, unanimated")
+    print("Test: a configured but idle charger keeps its node with a dashed arm")
     my_predbat.car_charging_power = 0
     my_predbat.car_charging_power_configured = True
     html = web.get_power_flow_diagram()
-    if 'class="pf-car"' not in html:
+    if ">Car<" not in html:
         print("  ERROR: a configured charger should stay on the diagram when it is not charging")
         failed += 1
-    if 'class="pf-flow pf-car"' in html:
-        print("  ERROR: the idle car arm should be a static guide line, as the PV arm is when not generating")
+    car_arm = html[html.find("<!-- House to Car") :] if "<!-- House to Car" in html else ""
+    if "stroke-dasharray" not in car_arm:
+        print("  ERROR: expected the idle car arm to be dashed, as the PV arm is when not generating")
         failed += 1
     if ">3000 W<" not in html:
-        print("  ERROR: the House pill should show the full load power when the car is drawing nothing")
+        print("  ERROR: the House circle should show the full load power when the car is drawing nothing")
         failed += 1
 
     # -------------------------------------------------------------------------
@@ -556,11 +718,11 @@ def run_web_power_flow_tests(my_predbat):
     my_predbat.car_charging_power = 3000
     my_predbat.car_charging_power_configured = True
     html = web.get_power_flow_diagram()
-    if "House load 0 watts" not in html:
-        print("  ERROR: expected the House remainder to clamp at 0 watts rather than go negative")
+    if house_reading(html) != "0 W":
+        print(f"  ERROR: expected the House remainder to clamp at 0 W rather than go negative, got '{house_reading(html)}'")
         failed += 1
     if "-2000 W" in html:
-        print("  ERROR: the House pill must never show a negative load")
+        print("  ERROR: the House circle must never show a negative load")
         failed += 1
 
     # -------------------------------------------------------------------------
@@ -575,14 +737,17 @@ def run_web_power_flow_tests(my_predbat):
     my_predbat.car_charging_power = 7363
     my_predbat.car_charging_power_configured = True
     html = web.get_power_flow_diagram()
-    if "House load 542 watts" not in html:
-        print("  ERROR: expected the House pill to keep its whole 542 W with the car outside the CT clamp")
+    if house_reading(html) != "542 W":
+        print(f"  ERROR: expected the House circle to keep its whole 542 W with the car outside the CT clamp, got '{house_reading(html)}'")
         failed += 1
     if ">7363 W<" not in html:
         print("  ERROR: expected the car charging power to still be labelled on its own arm")
         failed += 1
-    if "fed from the grid" not in html:
+    if "grid-car-path" not in html:
         print("  ERROR: a charger outside the CT clamp draws from the incoming supply, so its arm should run from the Grid")
+        failed += 1
+    if "house-car-path" in html:
+        print("  ERROR: the car arm should not run from the House when the charger is outside the CT clamp")
         failed += 1
 
     # -------------------------------------------------------------------------
@@ -592,11 +757,14 @@ def run_web_power_flow_tests(my_predbat):
     my_predbat.load_power = 7905
     my_predbat.car_charging_power = 7363
     html = web.get_power_flow_diagram()
-    if "House load 542 watts" not in html:
-        print("  ERROR: expected 7905 - 7363 = 542 W in the House pill with the car inside the CT clamp")
+    if house_reading(html) != "542 W":
+        print(f"  ERROR: expected 7905 - 7363 = 542 W in the House circle with the car inside the CT clamp, got '{house_reading(html)}'")
         failed += 1
-    if "fed from the house" not in html:
+    if "house-car-path" not in html:
         print("  ERROR: the car arm should run from the House when the charger is behind the CT clamp")
+        failed += 1
+    if "grid-car-path" in html:
+        print("  ERROR: the car arm should not be hung off the Grid when the charger is behind the CT clamp")
         failed += 1
 
     # dashboard_item() records an entity in four separate stores, and a lingering
@@ -605,6 +773,12 @@ def run_web_power_flow_tests(my_predbat):
         store.pop(my_predbat.prefix + ".car_charging_power", None)
     if (my_predbat.prefix + ".car_charging_power") in my_predbat.dashboard_index:
         my_predbat.dashboard_index.remove(my_predbat.prefix + ".car_charging_power")
+
+    failed += run_power_flow_icon_tests(my_predbat, web)
+    failed += run_power_flow_colour_tests(my_predbat, web)
+    failed += run_battery_icon_tests(my_predbat, web)
+    failed += run_power_flow_geometry_tests(my_predbat, web)
+    failed += run_overview_api_tests(my_predbat, web)
 
     my_predbat.args = original_args
     my_predbat.load_power = original_load_power

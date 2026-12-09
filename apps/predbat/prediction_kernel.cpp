@@ -66,7 +66,8 @@
 // ABI 13 (car cancel branch): both of the above, plus cancel_floor_kw, each cancellable slot's car charge rate, after cancel_penalty_rate in PkContext.
 // ABI 12 (main): the charge and discharge curves are rate grid curve rows of PK_CURVE_WIDTH (the battery rate grids).
 // ABI 14: the car cancel branch's ABI 13 merged with main's ABI 12 - the cancel table and the PK_CURVE_WIDTH curve rows.
-#define PK_ABI_VERSION 14
+// ABI 15: inverter_reserve_full_only_above_80 follows inverter_support_feedin_first in PkContext (#6423).
+#define PK_ABI_VERSION 15
 #define PK_CURVE_WIDTH 103 // a rate grid curve row: 101 SoC percents, the rated rate, then the absolute temperature cap
 // Parity 14: the explicit (mode, target, power) fields replace the packed double throughout the hot
 // loop (see the ABI 6 note); the floor a target exports to now reads the target field, matching
@@ -91,11 +92,14 @@
 // Parity 22 (car cancel branch): the car cancel branch's parity 21 merged with main's parity 20.
 // Parity 21 to 23 (main): the battery rate grids - each step's charge and discharge rate from a rate grid curve row.
 // Parity 24: the car cancel branch's parity 22 merged with main's parity 23.
-#define PK_PARITY_REVISION 24
+// Parity 25: a Powerwall hold in the 81-96% band charges its grid top-up losses to metric_keep (#6423).
+#define PK_PARITY_REVISION 25
 #define PK_MAX_CARS 8
 #define PK_CANCEL_MAX_SLOTS 64 // Must equal car_cancel.py CAR_CANCEL_MAX_SLOTS (it sizes PkContext's cancel arrays), so a change to either needs an ABI bump - the cancelled set is a 64-bit mask
 #define PK_RUN_EVERY 5 // const.py RUN_EVERY
 #define PK_KEEP_TARGET_MIN_RATE 1.0 // const.py KEEP_TARGET_MIN_RATE
+#define PK_BAND_HOLD_MIN_PERCENT 80 // prediction.py BAND_HOLD_MIN_PERCENT
+#define PK_BAND_HOLD_ROUND_UP_PERCENT 97 // prediction.py BAND_HOLD_ROUND_UP_PERCENT
 #define PK_EXPORT_MODE_TARGET 0 // const.py EXPORT_MODE_TARGET
 #define PK_EXPORT_MODE_FREEZE 1 // const.py EXPORT_MODE_FREEZE
 #define PK_EXPORT_MODE_IDLE 2   // const.py EXPORT_MODE_IDLE
@@ -121,117 +125,36 @@ inline bool pk_export_is_freeze(int32_t mode) { return mode == PK_EXPORT_MODE_FR
 // Mirror of CPython round(x, n): correctly-rounded decimal rounding (ties to even).
 // snprintf performs a correctly-rounded binary->decimal conversion and strtod a
 // correctly-rounded decimal->binary conversion, matching CPython's _Py_dg_dtoa path.
-// The buffer must fit DBL_MAX ("%.*f" of 1e308 is ~310 digits before the point plus
-// ndigits after it) - a short buffer silently truncates and strtod then parses a
-// completely different number.
 double round_py_slow(double value, int ndigits)
 {
     if (!std::isfinite(value)) {
         return value;
     }
-    char buf[512];
+    char buf[64];
     snprintf(buf, sizeof(buf), "%.*f", ndigits, value);
     return strtod(buf, nullptr);
 }
 
-// Exact integer fast path for round_py, ~20x faster than the snprintf/strtod route
-// and bit-identical to it (verified against CPython round() directly, and by the
-// kernel parity suite).
+// round_py with the snprintf+strtod round trip (~96ns, the most expensive thing in the SoC-range and
+// window-end loops) replaced by arithmetic wherever that provably gives the same double.
 //
-// Writing the input as value = +/- M * 2^E with M a 53-bit integer:
-//   E >= 0  -> value is integer-valued, so rounding to ndigits >= 0 is a no-op.
-//   E <  0  -> the exact product value * 10^ndigits is the rational M*10^n / 2^P
-//              (P = -E), so the correctly-rounded (half-to-even) decimal integer q
-//              can be computed in exact integer arithmetic, no floating point involved.
-// q / 10^n is then a ratio of two exactly-representable doubles, and IEEE division
-// is correctly rounded, which reproduces the decimal->binary half of the old path.
-// Inputs outside the range where those guarantees hold defer to round_py_slow.
-//
-// The scaling is done in the narrowest integer type that cannot overflow: M*10^n fits
-// in uint64_t up to ndigits 3 (2^53 * 10^3 < 2^63), which covers the kernel's two hot
-// calls (ndigits 1 and 3) and is ~2x cheaper than __int128 even on 64-bit hosts. Wider
-// ndigits (the once-per-run 6) needs __int128, which is a 64-bit-target extension - the
-// addon also ships i686 and armv7l binaries (see build_kernel_cross.sh), and on those
-// the wide cases simply fall through to round_py_slow.
-const double PK_POW10[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
-const uint64_t PK_IPOW10[] = {1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL, 100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL, 1000000000000ULL, 10000000000000ULL, 100000000000000ULL, 1000000000000000ULL};
-
-// -DPK_NO_INT128 forces the narrow-only path on a 64-bit host so it can be tested
-// without a cross toolchain
-#if defined(__SIZEOF_INT128__) && !defined(PK_NO_INT128)
-#define PK_ROUND_MAX_DIGITS 15
-typedef unsigned __int128 pk_round_wide;
-#else
-#define PK_ROUND_MAX_DIGITS 3
-typedef uint64_t pk_round_wide;
-#endif
-#define PK_ROUND_NARROW_DIGITS 3
-
-// Computes round_half_even(mantissa * 10^ndigits / 2^shift) exactly in UInt.
-// Returns false when the result would not be exactly representable as a double,
-// in which case the caller must fall back to the slow path.
-template <typename UInt>
-inline bool round_scaled(uint64_t mantissa, int ndigits, int shift, uint64_t &out)
+// With p = 10^ndigits (exact), y = value * p carries at most half an ulp of error. The correctly
+// rounded decimal snprintf prints is the integer k nearest the EXACT value * p; nearbyint(y) is the
+// integer nearest y. The two agree whenever y is further than half an ulp from a half-integer, and the
+// guard below demands 1e-6, well above half an ulp of any |y| < 1e9. The string then denotes k / p,
+// and strtod returns the double nearest k / p - which is exactly what the IEEE division k / p returns,
+// as k and p are both exact. Anything near a tie, large, or non-finite takes the original path.
+// pk_verify_round_py compares the two bit for bit, ties and signed zeros included.
+__attribute__((noinline)) double round_py(double value, int ndigits)
 {
-    const int width = static_cast<int>(sizeof(UInt)) * 8;
-    const UInt num = static_cast<UInt>(mantissa) * static_cast<UInt>(PK_IPOW10[ndigits]);
-    UInt rounded;
-    if (shift >= width) {
-        // num < 2^(width-1) <= 2^(shift-1), i.e. strictly below the halfway point
-        rounded = 0;
-    } else {
-        const UInt quot = num >> shift;
-        const UInt rem = num - (quot << shift);
-        const UInt half = static_cast<UInt>(1) << (shift - 1);
-        rounded = quot;
-        if (rem > half) {
-            rounded = quot + 1;
-        } else if (rem == half && (quot & 1)) {
-            rounded = quot + 1; // ties to even
-        }
-    }
-    if (rounded >> 53) {
-        return false;
-    }
-    out = static_cast<uint64_t>(rounded);
-    return true;
-}
-
-inline double round_py(double value, int ndigits)
-{
-    if (!std::isfinite(value)) {
-        return value;
-    }
-    if (ndigits >= 0 && ndigits <= PK_ROUND_MAX_DIGITS) {
-        uint64_t bits;
-        std::memcpy(&bits, &value, sizeof(bits));
-        const int biased = static_cast<int>((bits >> 52) & 0x7FF);
-        const uint64_t frac = bits & 0xFFFFFFFFFFFFFULL;
-
-        uint64_t mantissa;
-        int exponent;
-        if (biased == 0) {
-            if (frac == 0) {
-                return value; // +/- 0.0
-            }
-            mantissa = frac;
-            exponent = -1074;
-        } else {
-            mantissa = frac | (1ULL << 52);
-            exponent = biased - 1075;
-        }
-
-        if (exponent >= 0) {
-            return value; // integer-valued
-        }
-
-        const int shift = -exponent; // always >= 1 here
-        if (shift <= 100) {
-            uint64_t rounded;
-            const bool ok = (ndigits <= PK_ROUND_NARROW_DIGITS) ? round_scaled<uint64_t>(mantissa, ndigits, shift, rounded) : round_scaled<pk_round_wide>(mantissa, ndigits, shift, rounded);
-            if (ok) {
-                const double out = static_cast<double>(rounded) / PK_POW10[ndigits];
-                return (bits >> 63) ? -out : out;
+    static const double pow10[] = {1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0};
+    if (ndigits >= 0 && ndigits <= 6 && std::isfinite(value)) {
+        const double p = pow10[ndigits];
+        const double y = value * p;
+        if (std::fabs(y) < 1e9) {
+            const double distance = std::fabs((y - std::floor(y)) - 0.5);
+            if (distance > 1e-6) {
+                return std::nearbyint(y) / p;
             }
         }
     }
@@ -256,8 +179,7 @@ int32_t calc_percent_limit(double charge_limit, double soc_max)
     if (soc_max <= 0) {
         return 0;
     }
-    // Clamp to [0, 100]: a slightly-negative SoC must not index curve[] out of bounds
-    return std::max(std::min(static_cast<int32_t>((charge_limit / soc_max * 100.0) + 0.5), 100), 0);
+    return std::min(static_cast<int32_t>((charge_limit / soc_max * 100.0) + 0.5), 100);
 }
 
 // The SoC percent that Python's round(soc, 1) -> calc_percent_limit() pair produces.
@@ -322,12 +244,8 @@ double smallest_soc_for_percent(double soc_max, int32_t p, double hi_d)
 }
 
 // Boundaries of the 101 SoC percent buckets, so the hot loop can map SoC to percent with a binary
-// search over doubles instead of a round_py. Upstream added this when round_py was snprintf+strtod
-// at ~96ns - the most expensive thing in the loop, and unusable under threading because it
-// serialises on the C library's global locale. This fork's round_py takes the exact-integer fast
-// path above at ~7ns and touches no locale, so the table is no longer load-bearing for speed. It is
-// kept because it is pinned equivalent by pk_verify_soc_percent_table and removing it would be a
-// behaviour change to justify on its own, not a side effect of a merge.
+// search over doubles instead of a round_py (snprintf + strtod, ~96ns and the most expensive thing
+// in the loop - and unusable under threading, since it serialises on the C library's global locale).
 // out[p] is the smallest SoC that reads as p percent; out[0] is unused.
 void build_soc_percent_thresholds(std::vector<double> &out, double soc_max)
 {
@@ -413,7 +331,7 @@ struct PkContext {
     const uint64_t *cancel_need_mask;         // per step: the cancellable dispatches covering it (rounded out to half hours)
     const int32_t *cancel_trusted;            // per step: 1 when a dispatch that cannot be cancelled covers it
     const double *cancel_revert_rate;         // per step: the rate a cancelled dispatch reverts to, or negative when it cannot
-    double cancel_penalty_rate;               // what each cancelled kWh costs to buy back (rate_max_base times the margin)
+    double cancel_penalty_rate;               // what each cancelled kWh costs to buy back (car_cancel.py CarCancelTable.penalty_rate)
     double cancel_floor_kw[PK_CANCEL_MAX_SLOTS]; // slot j's car charge rate: a cancelled step is charged on at least this
 
     double soc_kw;
@@ -469,6 +387,7 @@ struct PkContext {
     int32_t calculate_export_on_pv;
     int32_t inverter_can_charge_during_export;
     int32_t inverter_support_feedin_first;
+    int32_t inverter_reserve_full_only_above_80;
     int32_t num_cars;
     int32_t car_energy_reported_load;
     int32_t car_charging_from_battery;
@@ -662,9 +581,7 @@ struct ContextStore {
 };
 
 std::mutex g_context_mutex;
-// shared_ptr so pk_run can hold the context alive for the whole run even if
-// pk_context_free (e.g. a GC finaliser on another thread) erases it mid-run
-std::map<int64_t, std::shared_ptr<ContextStore>> g_contexts;
+std::map<int64_t, std::unique_ptr<ContextStore>> g_contexts;
 int64_t g_next_handle = 1;
 
 // Mirror of prediction.py get_diff()
@@ -846,17 +763,6 @@ int32_t pk_abi_version(void)
 int32_t pk_parity_revision(void)
 {
     return PK_PARITY_REVISION;
-}
-
-// Test-only hook exposing round_py so tests/test_round_py_parity.py can drive it
-// directly and diff it against CPython's round(), which is the real parity target.
-// Nothing in the prediction path calls this; it exists because round_py sits in an
-// anonymous namespace and would otherwise only be reachable through a full
-// simulation, which never feeds it the extreme magnitudes that broke the old
-// snprintf implementation.
-double pk_round_py_test(double value, int32_t ndigits)
-{
-    return round_py(value, static_cast<int>(ndigits));
 }
 
 // Create a per-plan context; deep-copies all arrays. Returns a handle (>0) or 0 on error.
@@ -1156,6 +1062,10 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
     const double battery_rate_max_charge = c->battery_rate_max_charge;
     const double battery_rate_max_charge_dc = c->battery_rate_max_charge_dc;
     const double battery_rate_max_discharge = c->battery_rate_max_discharge;
+    // Powerwall band hold penalty - prediction.py band_hold_loss_factor (#6423)
+    const bool band_hold_enable = c->inverter_reserve_full_only_above_80 != 0;
+    const double band_hold_round_trip = inverter_loss * inverter_loss * battery_loss * battery_loss_discharge;
+    const double band_hold_loss_factor = band_hold_round_trip > 0 ? (1.0 / band_hold_round_trip - 1.0) : 0.0;
     const double battery_rate_max_export = c->battery_rate_max_export;
     const double battery_rate_min = c->battery_rate_min;
     const double inverter_freeze_export_discharge_rate = c->inverter_freeze_export_discharge_rate;
@@ -1172,6 +1082,7 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
         const int32_t minute = k * step;
         const int32_t minute_absolute = minute + c->minutes_now;
         double reserve_expected = reserve;
+        bool band_hold = false;
         bool force_charging = false;
 
         // Rates - prediction.py:577-580
@@ -1198,7 +1109,7 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
             // Worst case the slot goes away: the tariff's highest rate, or the slot's own if an event makes it dearer
             import_rate = std::max(c->rate_max, import_rate);
         }
-        double export_rate = c->rate_export[k];
+        const double export_rate = c->rate_export[k];
 
         // Alert - prediction.py:583
         const double alert_keep = c->alert_keep[k];
@@ -1248,6 +1159,10 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
             }
             if (c->set_reserve_enable && (soc >= charge_limit_n)) {
                 reserve_expected = std::max(charge_limit_n, reserve);
+                if (band_hold_enable) {
+                    const int32_t hold_percent = calc_percent_limit(reserve_expected, soc_max);
+                    band_hold = hold_percent > PK_BAND_HOLD_MIN_PERCENT && hold_percent < PK_BAND_HOLD_ROUND_UP_PERCENT;
+                }
             }
         }
 
@@ -1259,11 +1174,10 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
         // Save SoC prediction data - prediction.py:627-628. Batched scenarios pass a null buffer
         // (their caller discards the series); the rounded value is still what feeds the SoC range,
         // so the range matches a Python scan over predict_soc exactly.
-        // The rounding is only paid when something actually consumes the value. soc itself is never
-        // rounded - the result feeds soc_out and the SoC range and nothing else - so skipping it
-        // when a batched scenario wants neither cannot change the simulation. Upstream measured
-        // this skip at -13% when round_py was snprintf+strtod at ~96ns; on this fork's ~7ns
-        // exact-integer round_py the saving is far smaller, but it is still strictly free.
+        // round_py is snprintf+strtod, ~96ns and by far the most expensive thing in this loop, so it
+        // is only paid when something actually consumes the value. soc itself is never rounded - the
+        // result feeds soc_out and the SoC range and nothing else - so skipping it when a batched
+        // scenario wants neither cannot change the simulation.
         const bool in_soc_range = want_soc_range && k >= soc_range_start_step && k <= soc_range_end_step;
         const bool at_export_end = want_export_end_soc && export_end_at_step[k] >= 0;
         if (s->soc_out || in_soc_range || at_export_end) {
@@ -1617,6 +1531,13 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
 
             if (diff > 0) {
                 battery_draw = std::min({diff, discharge_rate_now_curve_step, inverter_limit, battery_to_min});
+                if (band_hold) {
+                    // What the hold kept the battery from supplying, at the battery's full rate - prediction.py held_back
+                    const double held_back = std::min({diff, battery_rate_max_discharge * step, inverter_limit}) - battery_draw;
+                    if (held_back > 0) {
+                        metric_keep += held_back * inverter_loss * band_hold_loss_factor * import_rate;
+                    }
+                }
             } else {
                 // Freeze Export disables charging, so the battery holds rather than absorbing the
                 // surplus - the #4207 recapture below is the only way it charges, and only for the
@@ -1744,7 +1665,6 @@ static int32_t pk_run_one(const ContextStore *store, const PkScenario *s, PkResu
         double diff = get_diff(battery_draw, pv_dc, pv_ac, load_yesterday, inverter_loss, inverter_loss_recp);
         if (diff < 0 && std::fabs(diff) > export_limit) {
             const double over_limit = std::fabs(diff) - export_limit;
-            // Only solar PV is truly "clipped" (lost energy); excess battery discharge just gets limited
             pv_ac = std::max(pv_ac - over_limit, 0.0);
         }
 

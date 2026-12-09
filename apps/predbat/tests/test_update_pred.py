@@ -315,6 +315,9 @@ def test_a_valid_recent_plan_is_reused(my_predbat):
     my_predbat.plan_valid = True
     my_predbat.plan_last_updated = my_predbat.now_utc
     my_predbat.calculate_plan_every = 60
+    # The plan was already saved: save_plan_if_changed() only writes a changed plan, or one whose last write failed
+    my_predbat.plan_version_content = my_predbat.plan_content()
+    my_predbat.plan_save_pending = False
     stages = Stages(my_predbat)
 
     _drive(my_predbat, stages)

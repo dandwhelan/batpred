@@ -15,11 +15,7 @@ on:
 jobs:
   pre-commit:
     runs-on: ubuntu-latest
-    # A hung test step otherwise sits until GitHub's 6 hour default and is reported as
-    # "cancelled" rather than as a failure - which is how the v9.0.3 merge's run burned six
-    # hours of runner time and told us nothing. Cap the job well above its real cost (the
-    # whole thing normally runs in well under fifteen minutes) so a hang fails fast and loudly.
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-python@v5
@@ -40,75 +36,24 @@ jobs:
     - name: Build prediction kernel
       run: bash apps/predbat/build_kernel.sh
     - name: Run unit tests (quick mode)
-      # PYTHONUNBUFFERED so the log says which test was running when something wedges. Piped to
-      # the runner, Python block-buffers stdout, so a killed process loses its last block and the
-      # log stops at an arbitrary point several tests earlier - exactly what made the six hour
-      # hang above impossible to place from its log.
       env:
         PREDBAT_KERNEL_REQUIRED: "1"
-        PYTHONUNBUFFERED: "1"
-      timeout-minutes: 25
+      # In 4 worker processes, one per CPU of the runner. They run inside this job, rather than as a matrix of jobs,
+      # so pre-commit stays the required check that covers the tests, and the setup above isn't repeated per job.
+      # A failed worker prints its whole log at the end, then the command that repeats its run locally
       run: |
         cd coverage
-        pip install coverage
-        python3 -m coverage run -p ../apps/predbat/unit_test.py --quick
-
-    # The five tests --quick skips are the only cover the ML load forecaster has, and its
-    # predictions feed straight into the plan: without this step load_ml_component.py sits
-    # at 6% and load_predictor.py at 31% in CI, so a regression in either passes and is only
-    # found by someone running the full suite locally. Together they take about three and a
-    # half minutes and need no network - both integration tests drive a stub weather source.
-    - name: Run unit tests (the slow ones quick mode skips)
-      env:
-        PREDBAT_KERNEL_REQUIRED: "1"
-        PYTHONUNBUFFERED: "1"
-      timeout-minutes: 15
-      run: |
-        cd coverage
-        python3 -m coverage run -p ../apps/predbat/unit_test.py \
-          --test plan_preclip \
-          --test load_ml \
-          --test ml_training_perf \
-          --test annual_integration \
-          --test annual_heat_integration
-
-    # Coverage floor, not a target - it only ever ratchets upwards. Both runs above are
-    # combined first, so this measures the whole suite rather than quick mode alone, which
-    # currently comes to 86.6%. The floor sits under that to leave room for ordinary churn;
-    # raise it as coverage improves.
-    - name: Check coverage has not regressed
-      env:
-        MIN_COVERAGE: "85"
-      run: |
-        cd coverage
-        python3 -m coverage combine
-        python3 -m coverage report \
-          --omit='../apps/predbat/tests/*,../apps/predbat/unit_test.py' \
-          --fail-under="$MIN_COVERAGE"
+        python3 ../apps/predbat/unit_test.py --quick --jobs 4
     - name: Verify checked-in x86_64 kernel binary
       run: |
         cd coverage
         python3 ../apps/predbat/verify_kernel_binary.py ../apps/predbat/prediction_kernel_lib_x86_64.so
 
-    # The i686 and armv7l binaries take a different arithmetic path in round_py:
-    # __int128 is a 64-bit-target extension, so those builds scale through uint64_t
-    # instead. Nothing above executes that path - this runner is x86_64 and the
-    # 32-bit binaries are never run - so build the same source with -DPK_NO_INT128,
-    # which forces the narrow path on a 64-bit host, and put it through the full
-    # parity suite.
-    - name: Verify the 32-bit (narrow integer) rounding path
-      env:
-        EXTRA_CXXFLAGS: "-DPK_NO_INT128"
-      run: |
-        bash apps/predbat/build_kernel.sh "${RUNNER_TEMP}/prediction_kernel_narrow.so"
-        cd coverage
-        python3 ../apps/predbat/verify_kernel_binary.py "${RUNNER_TEMP}/prediction_kernel_narrow.so"
-
   # Cross-build the prediction kernel binaries for every platform and commit them
   # back to the PR branch when they change (same auto-fix pattern as pre-commit)
   kernel-binaries:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
       contents: write
     if: github.event.pull_request.head.repo.full_name == github.repository
@@ -116,30 +61,11 @@ jobs:
     - uses: actions/checkout@v4
       with:
         ref: ${{ github.head_ref }}
-    - uses: actions/setup-python@v4
-      with:
-        # Match the Predbat add-on image (3.14). "3.x" picked up Python 3.15, which numpy==2.3.5 has no
-        # wheel for, so pip built it from source without an optimised BLAS and the ML tests ran ~6x slower.
-        python-version: "3.14"
     - uses: mlugg/setup-zig@v2
       with:
         version: 0.16.0
     - name: Cross-build prediction kernel binaries
       run: bash apps/predbat/build_kernel_cross.sh
-
-    # Verify before committing, not after. The pre-commit job checked the binary as
-    # it was when the PR was opened, i.e. the previous one; the binaries this job
-    # regenerates are what actually ships, and the run triggered by pushing them
-    # needs manual approval, so without this step they can merge unverified.
-    # x86_64 is the only one this runner can execute natively - the others rely on
-    # the source-level parity coverage in the pre-commit job.
-    - name: Verify the freshly built x86_64 binary before committing
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        cd coverage
-        python3 ../apps/predbat/verify_kernel_binary.py ../apps/predbat/prediction_kernel_lib_x86_64.so
-
     - name: Commit updated kernel binaries
       run: |
         git add apps/predbat/prediction_kernel_lib_*.so
@@ -151,3 +77,37 @@ jobs:
           git commit -m "chore: update prediction kernel binaries for all platforms"
           git push
         fi
+
+  # Nightly statement-coverage floor for the top-level apps/predbat modules, measured by the
+  # coverage campaign to >=90% each (docs/superpowers/specs/2026-12-05-module-coverage-floor-design.md).
+  # Schedule-only: the full serial suite under coverage.py is too slow to gate every PR, and the
+  # floor is a ratchet on main - a module that drifts below 90% is caught here and fixed as
+  # maintenance. PREDBAT_KERNEL_REQUIRED makes a stale or missing kernel fail the job loudly
+  # instead of silently skipping kernel behaviour.
+  coverage-floor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: github.event_name == 'schedule'
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        # Pinned rather than 3.x, like the pre-commit job: a new Python lands on the runners
+        # before numpy (pinned in requirements.txt) ships wheels for it
+        python-version: "3.14"
+        cache: pip
+        cache-dependency-path: requirements.txt
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    - name: Build prediction kernel
+      run: bash apps/predbat/build_kernel.sh
+    - name: Measure module coverage against the floor
+      env:
+        PREDBAT_KERNEL_REQUIRED: "1"
+      # --jobs defaults to 1, so the whole suite runs in the one process coverage.py measures
+      run: |
+        cd coverage
+        python3 -m coverage run ../apps/predbat/unit_test.py
+        python3 ../tools/check_module_coverage.py

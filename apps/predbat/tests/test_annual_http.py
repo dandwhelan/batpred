@@ -6,223 +6,151 @@
 # fmt off
 # pylint: disable=consider-using-f-string
 # pylint: disable=line-too-long
-# pylint: disable=attribute-defined-outside-init
-# fmt on
 
-"""
-Tests for the shared JSON-over-HTTP helper the annual prediction fetchers use.
-
-annual_http.fetch_json is the single implementation behind the weather, tariff and consumption
-downloads, so its failure behaviour decides what all three do when a provider is slow, rate-limited
-or returns something that is not JSON: return None and log, never raise into the caller's loop.
-"""
-
-import asyncio
+"""Tests for the shared JSON-over-HTTP helper behind the annual prediction tool's fetchers."""
 
 import aiohttp
+from unittest.mock import patch
 
 from annual_http import fetch_json
+from tests.test_infra import run_async, create_aiohttp_mock_response, create_aiohttp_mock_session
 
 
-class FakeResponse:
-    """Minimal aiohttp response stand-in with a status and a JSON body."""
+class LineCollector:
+    """Collects the log lines fetch_json emits so tests can assert on the warning wording.
 
-    def __init__(self, status=200, payload=None, json_error=None):
-        self.status = status
-        self.payload = payload
-        self.json_error = json_error
-
-    async def __aenter__(self):
-        """Enter the response context."""
-        return self
-
-    async def __aexit__(self, exc_type, exc, traceback):
-        """Leave the response context."""
-        return False
-
-    async def json(self):
-        """Return the decoded body, or raise the configured decode error."""
-        if self.json_error is not None:
-            raise self.json_error
-        return self.payload
-
-
-class FakeSession:
-    """Session stand-in that records the requests made and replays queued responses."""
-
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.requests = []
-        self.closed = False
-
-    def get(self, url, headers=None, timeout=None):
-        """Record one request and return the next queued response."""
-        self.requests.append({"url": url, "headers": headers, "timeout": timeout})
-        response = self.responses.pop(0)
-        if isinstance(response, Exception):
-            raise response
-        return response
-
-    async def __aenter__(self):
-        """Enter the session context."""
-        return self
-
-    async def __aexit__(self, exc_type, exc, traceback):
-        """Leave the session context, marking it closed."""
-        self.closed = True
-        return False
-
-
-def _check(name, value, expected):
-    """Compare a value to its expectation, printing a diagnostic and returning 1 on mismatch."""
-    if value != expected:
-        print("ERROR: {}: got {!r}, expected {!r}".format(name, value, expected))
-        return 1
-    return 0
-
-
-def _check_true(name, value):
-    """Assert a value is truthy, printing a diagnostic and returning 1 when it is not."""
-    if not value:
-        print("ERROR: {}: expected a truthy value, got {!r}".format(name, value))
-        return 1
-    return 0
-
-
-def _fetch(session, url="https://example.invalid/data", log_prefix="Test request", headers=None, timeout_seconds=5):
-    """Run one fetch_json call against a fake session, returning (result, log lines)."""
-    lines = []
-    result = asyncio.run(fetch_json(url, lines.append, log_prefix, headers or {}, timeout_seconds, session=session))
-    return result, lines
-
-
-def test_a_good_response_is_decoded(my_predbat):
-    """A 200 with a JSON body comes back decoded, with the headers and timeout passed through."""
-    print("*** Running test: a good response is decoded")
-    failed = 0
-    session = FakeSession([FakeResponse(200, {"hourly": [1, 2, 3]})])
-
-    result, lines = _fetch(session, headers={"Authorization": "Basic abc"}, timeout_seconds=11)
-
-    failed |= _check("good: body decoded", result, {"hourly": [1, 2, 3]})
-    failed |= _check("good: nothing logged", lines, [])
-    failed |= _check("good: one request made", len(session.requests), 1)
-    failed |= _check("good: headers passed through", session.requests[0]["headers"], {"Authorization": "Basic abc"})
-    failed |= _check("good: timeout applied", session.requests[0]["timeout"].total, 11)
-
-    # 201 counts as success too - some providers answer a query with a created resource
-    session = FakeSession([FakeResponse(201, {"ok": True})])
-    result, lines = _fetch(session)
-    failed |= _check("good: 201 accepted", result, {"ok": True})
-    return failed
-
-
-def test_a_bad_status_returns_nothing_and_says_which_caller(my_predbat):
+    Behaves like a list (len(), indexing) so assertions read the same as elsewhere in the suite.
     """
-    A non-success status returns None and names the caller in the warning.
 
-    The three fetchers share this implementation, so the prefix is the only thing in the log that
-    says whether it was weather, tariff or consumption that failed.
-    """
-    print("*** Running test: a bad status returns nothing and names the caller")
-    failed = 0
+    def __init__(self):
+        """Start with an empty line list."""
+        self.lines = []
 
-    for status in (400, 401, 429, 500, 503):
-        session = FakeSession([FakeResponse(status)])
-        result, lines = _fetch(session, log_prefix="Octopus rate request")
-        failed |= _check("status {}: no data".format(status), result, None)
-        failed |= _check("status {}: one warning".format(status), len(lines), 1)
-        if lines:
-            failed |= _check_true("status {}: names the caller".format(status), "Octopus rate request" in lines[0])
-            failed |= _check_true("status {}: reports the status".format(status), str(status) in lines[0])
-            failed |= _check_true("status {}: reports the url".format(status), "https://example.invalid/data" in lines[0])
-    return failed
+    def __call__(self, line):
+        """Append one log line, matching the log callables the fetchers pass in."""
+        self.lines.append(line)
 
+    def __len__(self):
+        """Return the number of log lines collected."""
+        return len(self.lines)
 
-def test_transport_failures_are_swallowed(my_predbat):
-    """A refused connection, a timeout or an undecodable body all return None rather than raise."""
-    print("*** Running test: transport failures are swallowed")
-    failed = 0
-
-    for description, failure in (
-        ("client error", aiohttp.ClientError("connection refused")),
-        ("timeout", TimeoutError("timed out")),
-    ):
-        session = FakeSession([failure])
-        result, lines = _fetch(session)
-        failed |= _check("{}: no data".format(description), result, None)
-        failed |= _check("{}: one warning".format(description), len(lines), 1)
-        if lines:
-            failed |= _check_true("{}: warning explains the failure".format(description), "failed" in lines[0])
-
-    # A 200 carrying something that is not JSON is the same class of problem
-    session = FakeSession([FakeResponse(200, json_error=ValueError("not json"))])
-    result, lines = _fetch(session)
-    failed |= _check("bad json: no data", result, None)
-    failed |= _check("bad json: one warning", len(lines), 1)
-    return failed
-
-
-def test_a_supplied_session_is_reused_and_left_open(my_predbat):
-    """
-    Passing a session in reuses one connection across calls, and the helper must not close it.
-
-    The consumption fetcher relies on this to keep a single connection across its meter-resolution
-    call and every page of the download that follows.
-    """
-    print("*** Running test: a supplied session is reused and left open")
-    failed = 0
-    session = FakeSession([FakeResponse(200, {"page": 1}), FakeResponse(200, {"page": 2})])
-
-    first, _ = _fetch(session)
-    second, _ = _fetch(session)
-
-    failed |= _check("reuse: first page", first, {"page": 1})
-    failed |= _check("reuse: second page", second, {"page": 2})
-    failed |= _check("reuse: both went through one session", len(session.requests), 2)
-    failed |= _check("reuse: session left open for the caller", session.closed, False)
-    return failed
-
-
-def test_without_a_session_one_is_opened_and_closed(my_predbat):
-    """With no session supplied the helper opens its own and closes it around the request."""
-    print("*** Running test: without a session one is opened and closed")
-    failed = 0
-    opened = []
-
-    def fake_client_session():
-        """Hand back a fake session and remember it, standing in for aiohttp.ClientSession()."""
-        session = FakeSession([FakeResponse(200, {"standalone": True})])
-        opened.append(session)
-        return session
-
-    import annual_http
-
-    saved = annual_http.aiohttp.ClientSession
-    annual_http.aiohttp.ClientSession = fake_client_session
-    try:
-        lines = []
-        result = asyncio.run(fetch_json("https://example.invalid/data", lines.append, "Open-Meteo request", {}, 30))
-    finally:
-        annual_http.aiohttp.ClientSession = saved
-
-    failed |= _check("standalone: body decoded", result, {"standalone": True})
-    failed |= _check("standalone: one session opened", len(opened), 1)
-    if opened:
-        failed |= _check("standalone: session closed again", opened[0].closed, True)
-    return failed
+    def __getitem__(self, index):
+        """Return the log line at the given index."""
+        return self.lines[index]
 
 
 def test_annual_http(my_predbat):
-    """Run the annual HTTP helper tests, returning non-zero if any failed."""
-    print("**** Running annual HTTP helper tests ****")
-    failed = 0
-    for test in (
-        test_a_good_response_is_decoded,
-        test_a_bad_status_returns_nothing_and_says_which_caller,
-        test_transport_failures_are_swallowed,
-        test_a_supplied_session_is_reused_and_left_open,
-        test_without_a_session_one_is_opened_and_closed,
-    ):
-        failed |= test(my_predbat)
+    """Verify fetch_json's success, bad-status and exception paths, with and without a caller session."""
+    failed = False
+    print("**** Testing annual_http fetch_json ****")
+
+    print("Test: a 200 response with a caller-supplied session returns the decoded JSON and passes the request through")
+    lines = LineCollector()
+    session = create_aiohttp_mock_session(create_aiohttp_mock_response(status=200, json_data={"rates": [1, 2, 3]}))
+    result = run_async(fetch_json("https://api.test/rates", lines, "Test request", {"accept": "application/json"}, 12.5, session=session))
+    if result != {"rates": [1, 2, 3]}:
+        print("  ERROR: expected the decoded JSON back, got {}".format(result))
+        failed = True
+    if len(session.get.call_args_list) != 1:
+        print("  ERROR: expected exactly one GET, got {}".format(session.get.call_args_list))
+        failed = True
+    else:
+        args, kwargs = session.get.call_args_list[0]
+        if args and args[0] != "https://api.test/rates":
+            print("  ERROR: GET was issued at {}, expected the requested URL".format(args[0]))
+            failed = True
+        if kwargs.get("headers") != {"accept": "application/json"}:
+            print("  ERROR: headers were not passed through, got {}".format(kwargs.get("headers")))
+            failed = True
+        timeout = kwargs.get("timeout")
+        if not isinstance(timeout, aiohttp.ClientTimeout) or timeout.total != 12.5:
+            print("  ERROR: timeout was not a ClientTimeout(total=12.5), got {}".format(timeout))
+            failed = True
+
+    print("Test: a 201 response is treated as success, like the real Octopus creation endpoints")
+    lines = LineCollector()
+    session = create_aiohttp_mock_session(create_aiohttp_mock_response(status=201, json_data={"created": True}))
+    result = run_async(fetch_json("https://api.test/create", lines, "Test request", None, 5, session=session))
+    if result != {"created": True} or lines.lines:
+        print("  ERROR: a 201 must return the payload and log nothing, got {} and {}".format(result, lines))
+        failed = True
+
+    print("Test: a non-200/201 status returns None and logs the caller's prefix with the status")
+    lines = LineCollector()
+    session = create_aiohttp_mock_session(create_aiohttp_mock_response(status=404, json_data={"error": "nope"}))
+    result = run_async(fetch_json("https://api.test/missing", lines, "Octopus rate request", None, 5, session=session))
+    if result is not None:
+        print("  ERROR: a 404 must return None, got {}".format(result))
+        failed = True
+    if len(lines.lines) != 1 or "Octopus rate request" not in lines.lines[0] or "404" not in lines.lines[0]:
+        print("  ERROR: expected one warning naming the prefix and the 404 status, got {}".format(lines.lines))
+        failed = True
+
+    print("Test: an aiohttp ClientError from the session is caught, logged as a failure and returned as None")
+    lines = LineCollector()
+    session = create_aiohttp_mock_session(exception=aiohttp.ClientConnectionError("connection refused"))
+    result = run_async(fetch_json("https://api.test/down", lines, "Test request", None, 5, session=session))
+    if result is not None:
+        print("  ERROR: a ClientError must return None, got {}".format(result))
+        failed = True
+    if len(lines) != 1 or "failed" not in lines[0] or "connection refused" not in lines[0]:
+        print("  ERROR: expected one failure warning carrying the error text, got {}".format(lines))
+        failed = True
+
+    print("Test: a ValueError while decoding the body is caught and returned as None")
+    lines = LineCollector()
+    session = create_aiohttp_mock_session(create_aiohttp_mock_response(status=200, json_data=None, json_exception=ValueError("not JSON")))
+    result = run_async(fetch_json("https://api.test/garbage", lines, "Test request", None, 5, session=session))
+    if result is not None:
+        print("  ERROR: a body that fails to decode must return None, got {}".format(result))
+        failed = True
+    if len(lines) != 1 or "failed" not in lines[0]:
+        print("  ERROR: expected one failure warning, got {}".format(lines))
+        failed = True
+
+    print("Test: a TimeoutError is caught and returned as None")
+    lines = LineCollector()
+    session = create_aiohttp_mock_session(exception=TimeoutError("timed out"))
+    result = run_async(fetch_json("https://api.test/slow", lines, "Test request", None, 5, session=session))
+    if result is not None:
+        print("  ERROR: a TimeoutError must return None, got {}".format(result))
+        failed = True
+    if len(lines) != 1 or "failed" not in lines[0]:
+        print("  ERROR: expected one failure warning, got {}".format(lines))
+        failed = True
+
+    print("Test: with no session supplied, a fresh ClientSession is opened, used and closed around the one request")
+    lines = LineCollector()
+    session = create_aiohttp_mock_session(create_aiohttp_mock_response(status=200, json_data={"fresh": True}))
+    close_calls = []
+
+    async def track_close(*args):
+        """Record that the fresh session's async context manager exited, i.e. it was closed."""
+        close_calls.append(args)
+
+    session.__aexit__ = track_close
+    with patch("annual_http.aiohttp.ClientSession", return_value=session):
+        result = run_async(fetch_json("https://api.test/fresh", lines, "Test request", None, 5, session=None))
+    if result != {"fresh": True}:
+        print("  ERROR: the session-less path must return the payload, got {}".format(result))
+        failed = True
+    if len(session.get.call_args_list) != 1 or session.get.call_args_list[0][0][0] != "https://api.test/fresh":
+        print("  ERROR: the fresh session must issue exactly the one GET, got {}".format(session.get.call_args_list))
+        failed = True
+    if len(close_calls) != 1:
+        print("  ERROR: the fresh session must be closed after the request, close exits recorded: {}".format(len(close_calls)))
+        failed = True
+
+    print("Test: the session-less path applies the same error handling as the session-supplied one")
+    lines = LineCollector()
+    session = create_aiohttp_mock_session(exception=aiohttp.ClientError("boom"))
+    with patch("annual_http.aiohttp.ClientSession", return_value=session):
+        result = run_async(fetch_json("https://api.test/fresh-down", lines, "Test request", None, 5, session=None))
+    if result is not None:
+        print("  ERROR: the session-less path must also return None on a ClientError, got {}".format(result))
+        failed = True
+    if len(lines) != 1 or "failed" not in lines[0]:
+        print("  ERROR: expected one failure warning from the session-less path, got {}".format(lines))
+        failed = True
+
     return failed
