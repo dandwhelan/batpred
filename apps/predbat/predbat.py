@@ -408,6 +408,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         self.control_ledger = ControlLedger()
         self.control_ledger_restored = False
         self.control_monitor = ControlMonitor()
+        self.marginal_costs_slot = None  # 30-minute slot the marginal cost matrix was last computed for
         self.marginal_time_offsets = list(MARGINAL_TIME_OFFSETS)  # Marginal cost window offsets (minutes), replaced by calculate_marginal_costs() from marginal_forecast_hours
         self.inverter_needs_reset = False
         self.inverter_needs_reset_force = ""
