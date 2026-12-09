@@ -6518,7 +6518,7 @@ chart.render();
                 text += "<br><p>No data yet....</p>"
             yesterday_html = (result.get("yesterday") or {}).get("html", "")
             if yesterday_html:
-                text += "<details id='yesterday-{}'><summary>Yesterday replayed on {} (actual load and PV)</summary>\n{}\n</details>\n".format(id, html_module.escape(name), yesterday_html)
+                text += "<details id='yesterday-{}'><summary>Yesterday replayed on {} (actual load and PV)</summary>\n{}\n</details>\n".format(html_module.escape(str(id), quote=True), html_module.escape(name), yesterday_html)
 
         text += "</body></html>\n"
         return web.Response(content_type="text/html", text=text)
@@ -6549,8 +6549,8 @@ chart.render();
             if yesterday.get("existing_tariff"):
                 selected += '<font style="background-color:#aaFFaa;"> Existing </font>'
             text += "<tr><td><a href='#yesterday-{}'>{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n".format(
-                tariff_id,
-                tariff_id,
+                html_module.escape(str(tariff_id), quote=True),
+                html_module.escape(str(tariff_id)),
                 html_module.escape(str(name)),
                 self.to_pounds(yesterday.get("metric", 0)),
                 self.to_pounds(yesterday.get("cost", 0)),

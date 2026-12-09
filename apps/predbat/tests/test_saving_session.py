@@ -1665,6 +1665,20 @@ def test_saving_session_join_rejected(my_predbat):
     else:
         print("PASS: Successful join cleared the rejection")
 
+    # Test 4b: A request that fails before Octopus answers (no errors body) is not a refusal
+    print("\n*** Test 4b: Transient join failure is not recorded as a refusal ***")
+
+    async def failed_query(*args, **kwargs):
+        return None
+
+    api.async_graphql_query = failed_query
+    asyncio.run(api.async_join_saving_session_events("A-TEST", "REGION_ONLY"))
+    if "REGION_ONLY" in api.saving_session_join_rejected:
+        print("ERROR: Expected a transient failure to leave the event joinable, got {}".format(api.saving_session_join_rejected))
+        failed = True
+    else:
+        print("PASS: Transient join failure left the event joinable")
+
     # Test 5: With no errors recorded the reason is reported as unknown rather than blank
     print("\n*** Test 5: Missing error detail is described ***")
     api.last_graphql_errors = None

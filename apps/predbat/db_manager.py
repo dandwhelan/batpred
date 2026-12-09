@@ -15,14 +15,14 @@ IPC queue for database operations. Ensures thread-safe access to SQLite
 from multiple async contexts.
 """
 
-from datetime import timedelta, datetime, timezone
+from datetime import datetime, timezone
 import asyncio
 import inspect
 import sqlite3
 import time
 import traceback
 import threading
-from db_engine import DatabaseEngine, TIME_FORMAT_DB
+from db_engine import DatabaseEngine, TIME_FORMAT_DB, db_utc
 from component_base import ComponentBase
 
 IPC_TIMEOUT = 60.0  # Seconds to wait for IPC response
@@ -299,8 +299,10 @@ class DatabaseManager(ComponentBase):
         else:
             now_utc = self.now_utc_exact
 
-        # Convert time to GMT+0
-        now_utc = now_utc.replace(tzinfo=None) - timedelta(hours=now_utc.utcoffset().seconds // 3600)
+        # Convert time to GMT+0. utcoffset().seconds is always positive (UTC-8 reads as
+        # -1 day + 16h), so the old hours arithmetic shifted negative offsets the wrong way
+        # and dropped half-hour offsets; astimezone handles both.
+        now_utc = db_utc(now_utc)
         self.send_via_ipc("set_state", {"entity_id": entity_id, "state": state, "attributes": attributes, "timestamp": now_utc})
 
         item = {"last_changed": now_utc.strftime(TIME_FORMAT_DB), "state": state, "attributes": attributes}

@@ -119,6 +119,9 @@ COMPARE_PLAN_STATE = (
     "predict_metric_best10",
     "predict_soc_best90",
     "predict_metric_best90",
+    # The 30-minute slot the marginal cost matrix was computed for. Like the PV10/PV90 series it is only set on a
+    # publishing run, so this is a safeguard listed because calculate_plan() assigns it
+    "marginal_costs_slot",
 )
 # Battery and inverter values a tariff can override, reset after each tariff as well as at the end
 COMPARE_HARDWARE_STATE = ("soc_max", "battery_rate_max_charge", "battery_rate_max_charge_dc", "battery_rate_max_discharge", "battery_rate_max_export", "inverter_limit")

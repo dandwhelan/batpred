@@ -444,6 +444,11 @@ class AnnualPage:
             return None
 
         heat = {"predheat_mode": str(mode)}
+        # A Predheat in pump mode means the heat pump is already fitted, so the form starts
+        # in existing-owner mode. Without this the DEFAULT_HEAT False always won, leaving the
+        # box unticked beside a banner saying they already have one.
+        if str(mode) == "pump":
+            heat["existing_heat_pump"] = True
 
         cop = self._seasonal_cop(self._arg("heat_pump_efficiency", {}, domain="predheat"))
         if cop:

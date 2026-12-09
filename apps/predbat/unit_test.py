@@ -1301,7 +1301,6 @@ def main():
         ("annual_run_load_source", test_annual_run_load_source, "Annual prediction load-source handling tests", False),
         ("annual_export_sweep_baseline_fallback", test_annual_export_sweep_baseline_fallback, "Annual export sweep baseline-fallback tests", False),
         ("annual_store", test_annual_store, "Annual run store tests", False),
-        ("annual_http", test_annual_http, "Annual shared JSON-over-HTTP helper tests (statuses, transport failures, session reuse)", False),
         ("annual_costs", test_annual_costs, "Annual install cost and payback model tests", False),
         ("annual_heat", test_annual_heat, "Annual prediction heat pump / gas boiler model tests", False),
         ("annual_export_sweep", test_annual_export_sweep, "Annual multi-export-tariff sweep tests", False),

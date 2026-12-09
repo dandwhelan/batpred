@@ -1811,6 +1811,10 @@ class OctopusAPI(ComponentBase):
                 self.log("OctopusAPI: Joined saving session event {}".format(event_code))
                 if self.get_arg("set_event_notify"):
                     self.call_notify("Predbat: Joined Octopus saving event {}".format(event_code))
+            elif result is None and not self.last_graphql_errors:
+                # No GraphQL errors body means the request itself failed (timeout, 5xx, token
+                # refresh, non-JSON reply), not that Octopus refused - so the event stays joinable
+                self.log("Warn: OctopusAPI: Join request for saving session event {} failed before Octopus answered - it is still offered as joinable".format(event_code))
             elif result is None:
                 reason = self.describe_graphql_errors()
                 self.saving_session_join_rejected[event_code] = {"time": self.now_utc.strftime(TIME_FORMAT), "reason": reason}
@@ -2237,6 +2241,7 @@ class OctopusAPI(ComponentBase):
             dispatch_car = self.intelligent_dispatch_car() if len(active_devices) == 1 else 0
             if dispatch_car:
                 slot_list = [""] * dispatch_car + slot_list
+                smart_control_list = [""] * dispatch_car + smart_control_list
                 ready_list = [""] * dispatch_car + ready_list
                 limit_list = [""] * dispatch_car + limit_list
                 self.log("OctopusAPI: Intelligent device dispatches wired to car {}, the car that is plugged in".format(dispatch_car))
