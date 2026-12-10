@@ -20,7 +20,9 @@ stubs fail or succeed on sentinel config keys so each test drives exactly one br
 
 import asyncio
 import contextlib
-from datetime import date
+from datetime import date, datetime, timedelta
+
+import pytz
 
 import annual
 from annual import SCENARIO_FIELDS, SCENARIO_KEYS, AnnualConfigError, AnnualPredictor
@@ -643,5 +645,207 @@ def test_annual_run_load_source(my_predbat):
             failed = True
     finally:
         annual.OctopusConsumptionLoadProfile = original
+
+    return failed
+
+
+class _HeatStubWeatherClient(_StubWeatherClient):
+    """A _StubWeatherClient that also serves a year of hourly outdoor temperature.
+
+    A constant 5C everywhere: cold enough that every day carries space heating, so the heat
+    model has degree hours to spread and every sampled day has a heat pump load to plan.
+    """
+
+    temperature_c = 5.0
+
+    async def fetch_temperatures(self, year):
+        """Return hourly UTC temperatures from the last day of the previous year to 1 January of the next."""
+        start = datetime(year - 1, 12, 31, tzinfo=pytz.utc)
+        end = datetime(year + 1, 1, 2, tzinfo=pytz.utc)
+        series = {}
+        stamp = start
+        while stamp < end:
+            series[stamp] = self.temperature_c
+            stamp += timedelta(hours=1)
+        return series
+
+
+class _NoTemperatureWeatherClient(_StubWeatherClient):
+    """A _StubWeatherClient whose temperature download came back unusable."""
+
+    async def fetch_temperatures(self, year):
+        """Return an empty series, as AnnualWeather.fetch_temperatures does for a failed download."""
+        return {}
+
+
+# The flat rate the heat run's stub run_day bills every imported kWh at
+HEAT_RUN_RATE_P = 25.0
+
+
+def _load_costing_run_day(predbat, config, weather, tariff, load_source, day, midnight_utc, plans=None, baseline_tariff=None):
+    """A run_day stand-in that bills the day's real load profile at a flat rate in every scenario.
+
+    Reads the load source run() built, so a heat pump leg costs exactly its extra
+    electricity more than the gas leg, and an existing heat pump is really subtracted.
+    """
+    import_kwh = sum(load_source.minute_profile(day))
+    result = {key: {field: 0.0 for field in SCENARIO_FIELDS} for key in SCENARIO_KEYS}
+    for key in SCENARIO_KEYS:
+        result[key]["import_kwh"] = import_kwh
+        result[key]["cost_p"] = import_kwh * HEAT_RUN_RATE_P
+    return result
+
+
+def heat_config(heat, annual_kwh=3800):
+    """Return a one-month (January 2025) config with the given heat block."""
+    config = base_config(months=[1], year=2025, timezone="Europe/London")
+    config["annual"]["load"]["annual_kwh"] = annual_kwh
+    config["annual"]["heat"] = heat
+    return config
+
+
+def test_annual_run_heat(my_predbat):
+    """run()'s heat pump path: both legs planned per sampled day, the month's heating row,
+    the run-level heating totals, and the caveats each heat setting raises.
+    """
+    failed = False
+
+    print("Test: a prospective heat pump plans a gas leg and a heat pump leg and compares them")
+    predictor = AnnualPredictor(heat_config({"annual_gas_kwh": 12000, "water_gas_kwh": 2000}), log=_LogCollector())
+    with _stubbed_engine(run_day=_load_costing_run_day, weather_client=_HeatStubWeatherClient):
+        results = asyncio.run(predictor.run())
+    row = results["months"][0]
+    if row["status"] != "ok" or "heat" not in row or "scenarios_heatpump" not in row:
+        print("  ERROR: January should plan ok with a heat row and heat pump scenarios, got {}".format({key: row.get(key) for key in ("status", "reason")}))
+        return True
+    heat_row = row["heat"]
+    for key in SCENARIO_KEYS:
+        gas_cost = row["scenarios"][key]["cost_p"]
+        heat_cost = row["scenarios_heatpump"][key]["cost_p"]
+        scenario = heat_row["scenarios"][key]
+        if heat_cost <= gas_cost:
+            print("  ERROR: {}: the heat pump leg ({}) should cost more than the gas leg ({})".format(key, heat_cost, gas_cost))
+            failed = True
+        if abs(scenario["extra_electricity_p"] - (heat_cost - gas_cost)) > 0.01:
+            print("  ERROR: {}: extra electricity should be the difference between the legs, got {}".format(key, scenario))
+            failed = True
+        if abs(scenario["annual_saving_p"] - (heat_row["gas_avoided_p"] - scenario["extra_electricity_p"])) > 0.01:
+            print("  ERROR: {}: the saving should be the gas avoided less the extra electricity, got {}".format(key, scenario))
+            failed = True
+    # remove_gas_supply defaults to True, so the standing charge is avoided along with the units
+    if abs(heat_row["gas_avoided_p"] - heat_row["gas_total_p"]) > 0.01 or heat_row["gas_standing_charge_p"] <= 0:
+        print("  ERROR: with the gas supply removed the whole gas bill is avoided, got {}".format(heat_row))
+        failed = True
+
+    heat = results["annual"]["heat"]
+    if not heat or not heat.get("available") or heat.get("months_included") != 1:
+        print("  ERROR: the run-level heat result should cover the one month, got {}".format(heat))
+        failed = True
+    else:
+        if heat["gas_total_p"] != heat_row["gas_total_p"] or heat["scenarios"]["with_predbat"]["extra_electricity_p"] != heat_row["scenarios"]["with_predbat"]["extra_electricity_p"]:
+            print("  ERROR: a one-month run's heat totals should equal its month row")
+            failed = True
+        if heat["heat_pump_kwh_estimate"] <= 0:
+            print("  ERROR: the heat pump's own electricity estimate should be positive, got {}".format(heat["heat_pump_kwh_estimate"]))
+            failed = True
+        if "retained_gas_standing_charge_p" in heat:
+            print("  ERROR: a removed gas supply leaves no standing charge to retain")
+            failed = True
+
+    caveats = " ".join(results["caveats"])
+    for fragment in ["runs every scenario twice", "heating degree days", "hot water cylinder is on a fixed timer", "ordinary electrical load"]:
+        if fragment not in caveats:
+            print("  ERROR: expected a caveat containing '{}', got {}".format(fragment, results["caveats"]))
+            failed = True
+    if "already have a heat pump" in caveats:
+        print("  ERROR: a prospective buyer should not get the existing-owner caveat")
+        failed = True
+    if not any("heat pump modelled at SCOP" in line for line in predictor.log.lines):
+        print("  ERROR: the heat model should be logged once built, got {}".format(predictor.log.lines))
+        failed = True
+
+    print("Test: an existing heat pump bigger than the household load is subtracted, and the shortfall reported")
+    heat_settings = {
+        "existing_heat_pump": True,
+        "heat_pump_kwh": 6000,
+        "water_heat_pump_kwh": 1000,
+        "smart_hot_water": True,
+        "remove_gas_supply": False,
+        "water_charges_per_day": 1,
+        "cylinder_volume_l": 30,
+    }
+    predictor = AnnualPredictor(heat_config(heat_settings, annual_kwh=100), log=_LogCollector())
+    with _stubbed_engine(run_day=_load_costing_run_day, weather_client=_HeatStubWeatherClient):
+        results = asyncio.run(predictor.run())
+    if type(predictor.gas_load_source).__name__ != "HeatPumpRemovedLoadProfile":
+        print("  ERROR: an existing heat pump should be subtracted from the configured load, got {}".format(type(predictor.gas_load_source).__name__))
+        failed = True
+    caveats = " ".join(results["caveats"])
+    for fragment in ["already have a heat pump", "cylinder is smart", "cannot cover it", "does not fit inside the annual electricity figure"]:
+        if fragment not in caveats:
+            print("  ERROR: expected a caveat containing '{}', got {}".format(fragment, results["caveats"]))
+            failed = True
+    logged = " ".join(predictor.log.lines)
+    if "cannot cover it" not in logged or "does not fit inside" not in logged:
+        print("  ERROR: the cylinder and residual warnings should also be logged")
+        failed = True
+    heat = results["annual"]["heat"]
+    if not heat or heat.get("retained_gas_standing_charge_p") != heat.get("gas_standing_charge_p"):
+        print("  ERROR: keeping the gas supply should retain its standing charge, got {}".format(heat))
+        failed = True
+    row = results["months"][0]
+    if row.get("heat") and abs(row["heat"]["gas_avoided_p"] - row["heat"]["gas_unit_cost_p"]) > 0.01:
+        print("  ERROR: with the gas supply kept only the unit cost is avoided, got {}".format(row["heat"]))
+        failed = True
+
+    print("Test: a month whose heat pump leg produced nothing reports the heat result as unavailable")
+
+    def gas_only_run_day(predbat, config, weather, tariff, load_source, day, midnight_utc, plans=None, baseline_tariff=None):
+        """Plan the gas leg as usual but return nothing for the heat pump leg."""
+        if type(load_source).__name__ == "HeatPumpLoadProfile":
+            return None
+        return _load_costing_run_day(predbat, config, weather, tariff, load_source, day, midnight_utc, plans=plans, baseline_tariff=baseline_tariff)
+
+    predictor = AnnualPredictor(heat_config({"annual_gas_kwh": 12000, "water_gas_kwh": 2000}), log=_LogCollector())
+    with _stubbed_engine(run_day=gas_only_run_day, weather_client=_HeatStubWeatherClient):
+        results = asyncio.run(predictor.run())
+    heat = results["annual"]["heat"]
+    if results["annual"]["months_included"] != 1 or "heat" in results["months"][0]:
+        print("  ERROR: the gas leg should still be included, with no heat row, got {}".format(results["months"][0]))
+        failed = True
+    if not heat or heat.get("available") is not False or heat.get("reason") != "No month produced a usable heat pump result." or "summary" not in heat:
+        print("  ERROR: expected an unavailable heat result with its reason and summary, got {}".format(heat))
+        failed = True
+
+    print("Test: a sampled day that fails in either leg is dropped from both")
+
+    def failing_run_day(predbat, config, weather, tariff, load_source, day, midnight_utc, plans=None, baseline_tariff=None):
+        """Fail every heat pump leg."""
+        if type(load_source).__name__ == "HeatPumpLoadProfile":
+            raise RuntimeError("heat leg failed")
+        return _load_costing_run_day(predbat, config, weather, tariff, load_source, day, midnight_utc, plans=plans, baseline_tariff=baseline_tariff)
+
+    predictor = AnnualPredictor(heat_config({"annual_gas_kwh": 12000, "water_gas_kwh": 2000}), log=_LogCollector())
+    with _stubbed_engine(run_day=failing_run_day, weather_client=_HeatStubWeatherClient):
+        results = asyncio.run(predictor.run())
+    row = results["months"][0]
+    if row["status"] != "unavailable" or row.get("failed_days") != ["2025-01-15"]:
+        print("  ERROR: a day whose heat leg failed should be dropped, leaving January unavailable, got {}".format(row))
+        failed = True
+    if not any("2025-01-15 in month 1 failed to plan/cost (RuntimeError: heat leg failed)" in line for line in predictor.log.lines):
+        print("  ERROR: the failed day should be logged with its error, got {}".format(predictor.log.lines))
+        failed = True
+
+    print("Test: a heat pump run with no usable temperature data stops with a config error")
+    predictor = AnnualPredictor(heat_config({"annual_gas_kwh": 12000, "water_gas_kwh": 2000}), log=_LogCollector())
+    with _stubbed_engine(run_day=_load_costing_run_day, weather_client=_NoTemperatureWeatherClient):
+        try:
+            asyncio.run(predictor.run())
+            print("  ERROR: a heat pump run without temperatures should raise AnnualConfigError")
+            failed = True
+        except AnnualConfigError as error:
+            if "Hourly outdoor temperature for 2025 could not be downloaded" not in str(error):
+                print("  ERROR: the error should say the temperatures could not be downloaded, got '{}'".format(error))
+                failed = True
 
     return failed

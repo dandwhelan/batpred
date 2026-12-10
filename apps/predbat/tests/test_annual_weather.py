@@ -15,7 +15,8 @@ from datetime import date, datetime, timedelta
 
 import pytz
 
-from annual_weather import ARCHIVE_URL, AnnualWeather, percentile
+import annual_weather as annual_weather_module
+from annual_weather import ARCHIVE_URL, AnnualWeather, WeatherYear, percentile
 
 ARRAYS = [{"kwp": 5.0, "declination": 35, "azimuth": 180, "efficiency": 0.95}]
 TWO_ARRAYS = [
@@ -446,6 +447,172 @@ def test_annual_weather_window(my_predbat):
     asyncio.run(windowed._fetch_series("https://example.test/archive", 2026, "actual"))
     if len(urls) == downloads_after_full:
         print("  ERROR: the windowed fetch was served the full-year cache entry")
+        failed = True
+
+    return failed
+
+
+def build_temperatures(start_day, hours, base=5.0):
+    """Build a synthetic Open-Meteo hourly temperature payload, one reading per UTC hour from start_day."""
+    start = datetime(start_day.year, start_day.month, start_day.day)
+    times = []
+    values = []
+    for hour in range(hours):
+        stamp = start + timedelta(hours=hour)
+        times.append(stamp.strftime("%Y-%m-%dT%H:%M"))
+        values.append(base + (hour % 24) * 0.5)
+    return {"hourly": {"time": times, "temperature_2m": values}}
+
+
+def test_annual_weather_temperatures(my_predbat):
+    """The heat model's outdoor temperature download: URL, parsing, cache and unusable payloads."""
+    failed = False
+    print("**** Testing annual_weather outdoor temperatures ****")
+    urls = []
+    payload = build_temperatures(date(2025, 1, 1), 48)
+    # A missing reading and a stamp Open-Meteo would never send are skipped, not fatal
+    payload["hourly"]["temperature_2m"][3] = None
+    payload["hourly"]["time"][4] = "not a time"
+
+    async def fake_fetch(url):
+        """Record the URL and return the synthetic temperature payload."""
+        urls.append(url)
+        return payload
+
+    print("Test: one request per site for the calendar year, with no tilt or azimuth")
+    storage = FakeAnnualStorage()
+    client = AnnualWeather([], latitude=51.5, longitude=-0.1, log=print, storage=storage, fetch_json=fake_fetch)
+    series = asyncio.run(client.fetch_temperatures(2025))
+    if len(urls) != 1:
+        print("  ERROR: expected one temperature request, got {}".format(urls))
+        failed = True
+    else:
+        url = urls[0]
+        for part in [ARCHIVE_URL, "latitude=51.5", "longitude=-0.1", "start_date=2025-01-01", "end_date=2026-01-01", "hourly=temperature_2m", "timezone=UTC"]:
+            if part not in url:
+                print("  ERROR: temperature URL should contain {}, got {}".format(part, url))
+                failed = True
+        if "tilt=" in url or "azimuth=" in url:
+            print("  ERROR: the temperature request is per site, it should carry no array orientation: {}".format(url))
+            failed = True
+
+    print("Test: readings are keyed by aware UTC hour, skipping missing values and bad stamps")
+    if len(series) != 46:
+        print("  ERROR: expected 46 of the 48 readings, got {}".format(len(series)))
+        failed = True
+    first = pytz.utc.localize(datetime(2025, 1, 1, 0, 0))
+    if series.get(first) != 5.0 or series.get(first + timedelta(hours=13)) != 11.5:
+        print("  ERROR: readings should map to their UTC hour: 00:00 -> {} (want 5.0), 13:00 -> {} (want 11.5)".format(series.get(first), series.get(first + timedelta(hours=13))))
+        failed = True
+    if first + timedelta(hours=3) in series:
+        print("  ERROR: an hour with no reading (None) should be left out")
+        failed = True
+    if any(stamp.tzinfo is None for stamp in series):
+        print("  ERROR: every key should be timezone-aware")
+        failed = True
+
+    print("Test: a repeated run is served from the cache")
+    if storage.saved_keys != [("annual", "temperature_2025_51.5_-0.1")]:
+        print("  ERROR: expected the download cached under temperature_2025_51.5_-0.1, got {}".format(storage.saved_keys))
+        failed = True
+    again = asyncio.run(client.fetch_temperatures(2025))
+    if len(urls) != 1 or again != series:
+        print("  ERROR: a cached year should not be downloaded again ({} requests) and should parse the same".format(len(urls)))
+        failed = True
+
+    print("Test: an unusable cache entry is discarded and fetched again")
+    storage = FakeAnnualStorage()
+    storage.cache[("annual", "temperature_2025_51.5_-0.1")] = {"hourly": {"time": ["2025-01-01T00:00"], "temperature_2m": []}}
+    urls.clear()
+    client = AnnualWeather([], latitude=51.5, longitude=-0.1, log=print, storage=storage, fetch_json=fake_fetch)
+    if len(asyncio.run(client.fetch_temperatures(2025))) != 46 or len(urls) != 1:
+        print("  ERROR: a poisoned cache entry should be replaced by a fresh download")
+        failed = True
+
+    print("Test: unusable downloads return an empty series and say why")
+    for bad, reason in [
+        (None, "no data"),
+        ({"hourly": {}}, "no hourly values"),
+        ({"hourly": {"time": ["2025-01-01T00:00"], "temperature_2m": []}}, "no hourly values"),
+        ({"hourly": {"time": ["2025-01-01T00:00", "2025-01-01T01:00"], "temperature_2m": [4.0]}}, "truncated (2 stamps, 1 values)"),
+    ]:
+        messages = []
+
+        async def bad_fetch(url, bad=bad):
+            """Return one unusable payload."""
+            return bad
+
+        storage = FakeAnnualStorage()
+        client = AnnualWeather([], latitude=51.5, longitude=-0.1, log=messages.append, storage=storage, fetch_json=bad_fetch)
+        result = asyncio.run(client.fetch_temperatures(2025))
+        if result != {}:
+            print("  ERROR: an unusable payload ({}) should give an empty series, got {} readings".format(reason, len(result)))
+            failed = True
+        if not any("outdoor temperature data for 2025 is unusable ({})".format(reason) in message for message in messages):
+            print("  ERROR: expected the log to give the reason '{}', got {}".format(reason, messages))
+            failed = True
+        if storage.saved_keys:
+            print("  ERROR: an unusable payload ({}) must not be cached".format(reason))
+            failed = True
+
+    print("Test: without storage the download is used directly")
+    urls.clear()
+    client = AnnualWeather([], latitude=51.5, longitude=-0.1, log=print, fetch_json=fake_fetch)
+    if len(asyncio.run(client.fetch_temperatures(2025))) != 46 or len(urls) != 1:
+        print("  ERROR: a client with no storage should still download and parse the year")
+        failed = True
+
+    return failed
+
+
+def test_annual_weather_monthly_and_fetcher(my_predbat):
+    """Monthly actual totals for fast mode, and the default Open-Meteo fetcher's request."""
+    failed = False
+    print("**** Testing annual_weather monthly totals and default fetcher ****")
+
+    print("Test: monthly_actual_kwh sums each month of the requested year and zero-fills the rest")
+    stamp = pytz.utc.localize(datetime(2025, 1, 31, 12, 0))
+    actual = {
+        stamp: 2.0,
+        stamp + timedelta(hours=1): 1.5,
+        pytz.utc.localize(datetime(2025, 2, 1, 12, 0)): 4.0,
+        pytz.utc.localize(datetime(2026, 1, 1, 12, 0)): 9.0,
+    }
+    year = WeatherYear(actual, {}, {}, False, set())
+    totals = year.monthly_actual_kwh(2025)
+    if sorted(totals) != list(range(1, 13)):
+        print("  ERROR: expected a total for every month, got {}".format(sorted(totals)))
+        failed = True
+    if totals.get(1) != 3.5 or totals.get(2) != 4.0 or any(totals[month] != 0.0 for month in range(3, 13)):
+        print("  ERROR: expected January 3.5, February 4.0 and nothing else from 2025, got {}".format(totals))
+        failed = True
+    if year.monthly_actual_kwh(2026)[1] != 9.0:
+        print("  ERROR: the following year's January should hold only its own 9.0 kWh")
+        failed = True
+    if year.forecast_periods is not year.actual_periods:
+        print("  ERROR: with no forecast archive the forecast series should fall back to the actuals")
+        failed = True
+
+    print("Test: the default fetcher asks annual_http for JSON with a two minute timeout")
+    calls = []
+
+    async def fake_http_fetch(url, log, label, headers, timeout):
+        """Record the arguments the default fetcher passes."""
+        calls.append((url, label, headers, timeout))
+        return {"ok": True}
+
+    saved_fetch = annual_weather_module.fetch_json
+    annual_weather_module.fetch_json = fake_http_fetch
+    try:
+        client = AnnualWeather(ARRAYS, latitude=51.5, longitude=-0.1, log=print)
+        result = asyncio.run(client.fetch_json("https://example.test/weather"))
+    finally:
+        annual_weather_module.fetch_json = saved_fetch
+    if result != {"ok": True}:
+        print("  ERROR: the default fetcher should return what annual_http gives it, got {}".format(result))
+        failed = True
+    if calls != [("https://example.test/weather", "Open-Meteo request", {"accept": "application/json", "user-agent": "predbat/1.0"}, 120)]:
+        print("  ERROR: unexpected default fetcher call {}".format(calls))
         failed = True
 
     return failed

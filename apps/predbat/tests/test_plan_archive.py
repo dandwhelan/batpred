@@ -129,6 +129,99 @@ def _test_blocked_directory(tmpdir, log):
     return failed
 
 
+def _test_save_edge_cases(tmpdir, log):
+    """An unknown kind is a caller bug and raises; unserialisable data and a bad interval are handled"""
+    failed = False
+    tz = pytz.timezone("Europe/London")
+    messages = []
+    archive = PlanArchive(tmpdir, lambda message: messages.append(message))
+    when = tz.localize(datetime(2026, 10, 19, 9, 0))
+
+    try:
+        archive.save("secrets", when, {})
+        print("  ERROR: saving an unknown kind should raise ValueError")
+        failed = True
+    except ValueError:
+        pass
+
+    # json.dumps fails before any file is opened, so the clean-up finds no temporary file to remove
+    if archive.save("plan", when, {"rows": object()}) is not None:
+        print("  ERROR: a plan that cannot be serialised should not be saved")
+        failed = True
+    if not any("could not save plan snapshot 20261019-0900" in message for message in messages):
+        print("  ERROR: the unserialisable plan should be logged, got {}".format(messages))
+        failed = True
+    if archive.list("plan") != [] or (os.path.isdir(archive.directory) and os.listdir(archive.directory)):
+        print("  ERROR: a failed save should leave nothing behind, got {}".format(os.listdir(archive.directory)))
+        failed = True
+
+    # An interval that is not a number falls back to the 30 minute default rather than raising
+    saved = [archive.save_plan(when + timedelta(minutes=minutes), {"m": minutes}, "bad") for minutes in (0, 29, 30)]
+    if saved != ["20261019-0900", None, "20261019-0930"]:
+        print("  ERROR: a non-numeric interval should fall back to 30 minute slots, got {}".format(saved))
+        failed = True
+
+    # A failed save does not use up its slot, so the next plan in that slot is still archived
+    retry = PlanArchive(tmpdir, log)
+    if retry.save_plan(when, {"rows": object()}, 30) is not None or retry.last_plan_slot is not None:
+        print("  ERROR: a failed save should not claim the slot, last_plan_slot {}".format(retry.last_plan_slot))
+        failed = True
+    if retry.save_plan(when + timedelta(minutes=5), {"m": 5}, 30) != "20261019-0905":
+        print("  ERROR: the next plan in a slot whose save failed should be archived")
+        failed = True
+    return failed
+
+
+def _test_prune_edge_cases(tmpdir, log):
+    """prune() keeps what it does not recognise, clears stale temporary files and survives a failed delete"""
+    failed = False
+    tz = pytz.timezone("Europe/London")
+    now = tz.localize(datetime(2026, 10, 19, 18, 0))
+
+    # An archive that has never been written has no directory, and nothing to prune
+    if PlanArchive(os.path.join(tmpdir, "never"), log).prune(now, 4) != 0:
+        print("  ERROR: pruning a missing archive directory should remove nothing")
+        failed = True
+
+    messages = []
+    archive = PlanArchive(tmpdir, lambda message: messages.append(message))
+    os.makedirs(archive.directory)
+
+    def touch(name, mtime=None):
+        """Create an empty file in the archive directory, optionally back-dated"""
+        path = os.path.join(archive.directory, name)
+        with open(path, "wb"):
+            pass
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    old_mtime = datetime(2026, 10, 1, 12, 0).timestamp()
+    stale_tmp = touch("plan_20261001-1200.json.gz.tmp", old_mtime)
+    fresh_tmp = touch("plan_20261019-1730.json.gz.tmp")
+    other_file = touch("notes.txt", old_mtime)
+    # Matches the name pattern but is not a real time: kept, as prune cannot tell its age
+    bad_date = touch("plan_20261399-2500.json.gz")
+    # An expired name that is a directory cannot be removed with os.remove: logged, not raised
+    os.makedirs(os.path.join(archive.directory, "compare_20261001-0000.json.gz"))
+
+    removed = archive.prune(now, 4)
+    if removed != 1:
+        print("  ERROR: only the stale temporary file should be removed, removed {}".format(removed))
+        failed = True
+    if os.path.exists(stale_tmp):
+        print("  ERROR: a temporary file older than the cut-off should be removed")
+        failed = True
+    for kept in (fresh_tmp, other_file, bad_date):
+        if not os.path.exists(kept):
+            print("  ERROR: prune removed {}, which it should keep".format(os.path.basename(kept)))
+            failed = True
+    if not any("could not remove compare_20261001-0000.json.gz" in message for message in messages):
+        print("  ERROR: a snapshot that could not be removed should be logged, got {}".format(messages))
+        failed = True
+    return failed
+
+
 def _test_archive_plan_hook(my_predbat, tmpdir):
     """output.archive_plan() saves the live plan and honours plan_archive_days"""
     failed = False
@@ -278,11 +371,16 @@ def test_plan_archive(my_predbat):
     if snapshot_label("20261019-0930") != "Mon 19 Oct 09:30" or snapshot_day("20261019-0930") != "Mon 19 Oct" or snapshot_label("bad") != "bad":
         print("  ERROR: snapshot labels wrong: {} / {}".format(snapshot_label("20261019-0930"), snapshot_day("20261019-0930")))
         failed = True
+    if snapshot_day("bad") != "" or snapshot_day(None) != "" or snapshot_label(None) != "None":
+        print("  ERROR: an id that is not a time should give an empty day and its own text as the label: {!r} / {!r}".format(snapshot_day("bad"), snapshot_label(None)))
+        failed = True
 
     for name, test in [
         ("save/list/load/prune", lambda d: _test_save_list_load_prune(d, my_predbat.log)),
         ("one plan per slot", lambda d: _test_save_plan_once_per_slot(d, my_predbat.log)),
         ("blocked directory", lambda d: _test_blocked_directory(d, my_predbat.log)),
+        ("save edge cases", lambda d: _test_save_edge_cases(d, my_predbat.log)),
+        ("prune edge cases", lambda d: _test_prune_edge_cases(d, my_predbat.log)),
         ("archive_plan hook", lambda d: _test_archive_plan_hook(my_predbat, d)),
         ("compare results hook", lambda d: _test_compare_archive_results(my_predbat, d)),
         ("web routes", lambda d: _test_web_routes(my_predbat, d)),
