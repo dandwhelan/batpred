@@ -364,7 +364,7 @@ from tests.test_solar_model import test_solar_model
 from tests.test_annual_profiles import test_annual_profiles
 from tests.test_annual_http import test_annual_http
 from tests.test_annual_load import test_annual_load, test_annual_load_octopus, test_annual_load_shapes, test_annual_load_octopus_http
-from tests.test_annual_weather import test_annual_weather, test_annual_weather_orientation_cache, test_annual_weather_window
+from tests.test_annual_weather import test_annual_weather, test_annual_weather_orientation_cache, test_annual_weather_window, test_annual_weather_temperatures, test_annual_weather_monthly_and_fetcher
 from tests.test_annual_tariff import test_annual_tariff
 from tests.test_octopus_domain import test_octopus_domain
 from tests.test_packed_rates import test_packed_rates
@@ -535,7 +535,7 @@ from tests.test_annual_export_sweep import (
     test_annual_export_sweep_tariff_threading,
     test_annual_export_sweep_baseline_fallback,
 )
-from tests.test_annual_run import test_annual_run_single, test_annual_run_fast_mode, test_annual_run_weather, test_annual_run_day_failures, test_annual_run_day_plans, test_annual_run_load_source
+from tests.test_annual_run import test_annual_run_single, test_annual_run_fast_mode, test_annual_run_weather, test_annual_run_day_failures, test_annual_run_day_plans, test_annual_run_load_source, test_annual_run_heat
 from tests.test_debug_history import test_debug_history
 from tests.select_tests import choose_tests, order_longest_first
 from tests.run_parallel import AUTO_JOBS, BLAS_THREAD_VARIABLES, Progress, load_timings, merge_timings, progress_line, resolve_jobs, run_workers, usable_cpus, worker_commands, worker_environment, worker_timings_paths, write_timings
@@ -1081,6 +1081,8 @@ def main():
         ("annual_weather", test_annual_weather, "Annual prediction Open-Meteo weather tests", False),
         ("annual_weather_orientation_cache", test_annual_weather_orientation_cache, "Annual weather cache keys separate roof orientations", False),
         ("annual_weather_window", test_annual_weather_window, "Annual weather month-window fetch tests", False),
+        ("annual_weather_temperatures", test_annual_weather_temperatures, "Annual weather outdoor temperature download tests", False),
+        ("annual_weather_monthly", test_annual_weather_monthly_and_fetcher, "Annual weather monthly totals and default fetcher tests", False),
         ("annual_tariff", test_annual_tariff, "Annual prediction tariff tests", False),
         ("octopus_domain", test_octopus_domain, "Octopus API domain move to api.oegb-kraken.energy (GH#5786)", False),
         ("packed_rates", test_packed_rates, "PackedRates per-minute rate series held packed in memory", False),
@@ -1299,6 +1301,7 @@ def main():
         ("annual_run_day_failures", test_annual_run_day_failures, "Annual prediction per-day failure handling tests", False),
         ("annual_run_day_plans", test_annual_run_day_plans, "Annual prediction per-day plan shape tests", False),
         ("annual_run_load_source", test_annual_run_load_source, "Annual prediction load-source handling tests", False),
+        ("annual_run_heat", test_annual_run_heat, "Annual prediction heat pump run tests", False),
         ("annual_export_sweep_baseline_fallback", test_annual_export_sweep_baseline_fallback, "Annual export sweep baseline-fallback tests", False),
         ("annual_store", test_annual_store, "Annual run store tests", False),
         ("annual_costs", test_annual_costs, "Annual install cost and payback model tests", False),
