@@ -39,6 +39,12 @@ DB_OPEN_RETRY_WAIT = 5
 # whole file, evicting a database-sized amount of page cache, so it is not worth doing
 # for a small saving on a memory-constrained machine.
 VACUUM_MIN_FREE_BYTES = 256 * 1024 * 1024
+# PRAGMA auto_vacuum value for INCREMENTAL: free pages stay in the file until an explicit
+# PRAGMA incremental_vacuum hands them back, which can be done a few at a time
+AUTO_VACUUM_INCREMENTAL = 2
+# How much free space one incremental vacuum step hands back. Small enough that a history
+# read queued behind it waits well under a second, even on SD-card storage
+INCREMENTAL_VACUUM_STEP_BYTES = 4 * 1024 * 1024
 # SQLite result codes that positively identify a damaged image, as opposed to a file that is
 # merely busy, unreachable, or held open by someone else
 SQLITE_CORRUPT = 11
@@ -89,6 +95,14 @@ class DatabaseEngine:
         """
         self.db = sqlite3.connect(self.db_path)
         self.db_cursor = self.db.cursor()
+        # auto_vacuum can only be chosen before the first table is created, so a new database starts in
+        # incremental mode here; an existing one is converted by its next full VACUUM (_maintenance_db)
+        try:
+            if self.db_cursor.execute("PRAGMA page_count").fetchone()[0] == 0:
+                self.db_cursor.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        except sqlite3.DatabaseError:
+            # A file SQLite can't read is left for _cleanup_db_retry() to check and quarantine, which reports it
+            pass
         # SQLite keeps up to 2 MiB of pages per connection by default; the history reads here are
         # indexed and small, so cap it at 256 KiB (a negative cache_size is in KiB). It is only a
         # memory saving, so a database that cannot take it - a damaged file reads "file is not a
@@ -262,36 +276,52 @@ class DatabaseEngine:
 
     def _maintenance_db(self):
         """
-        Nightly housekeeping: prune expired rows and reclaim the free pages left behind.
+        Nightly housekeeping: prune expired rows and arrange for the free pages left behind to be reclaimed.
 
-        Deleting rows only moves pages onto SQLite's free list, so the file never shrinks
-        on its own. VACUUM rebuilds it compactly, but it rewrites the whole file, which
-        evicts a database-sized amount of kernel page cache - enough to push a small
-        machine into swapping. So it only runs when there is enough free space to be
-        worth the churn, which in steady state means rarely rather than every night.
+        Deleting rows only moves pages onto SQLite's free list, so the file never shrinks on its own.
+
+        A database in incremental auto_vacuum mode is shrunk afterwards a few MB at a time by
+        _incremental_vacuum_step(), which the manager calls between queued requests, so history
+        reads never wait for more than one small step. This returns True when that is needed.
+
+        An older database (auto_vacuum NONE) can only be shrunk by a full VACUUM, which rewrites the
+        whole file on the database thread: every request queued behind it waits and may time out, and it
+        evicts a database-sized amount of kernel page cache, enough to push a small machine into swapping.
+        So it only runs once there is enough free space to be worth it, and that one VACUUM also converts
+        the file to incremental mode, so it is the last full rewrite the database needs.
         """
         start_time = time.time()
         size_before = self._db_size()
         deleted, deleted_daily = self._cleanup_db()
 
         free_bytes = self._freelist_bytes()
+        if self._auto_vacuum_mode() == AUTO_VACUUM_INCREMENTAL:
+            self.log("Info: db_engine: Nightly maintenance pruned {} rows ({} daily) in {} seconds, {} MB to reclaim incrementally".format(deleted, deleted_daily, round(time.time() - start_time, 1), round(free_bytes / (1024 * 1024), 1)))
+            return free_bytes > 0
+
         if free_bytes < VACUUM_MIN_FREE_BYTES:
             self.log(
                 "Info: db_engine: Nightly maintenance pruned {} rows ({} daily) in {} seconds, skipping vacuum ({} MB reclaimable, threshold {} MB)".format(
                     deleted, deleted_daily, round(time.time() - start_time, 1), round(free_bytes / (1024 * 1024), 1), round(VACUUM_MIN_FREE_BYTES / (1024 * 1024), 1)
                 )
             )
-            return
+            return False
 
         # VACUUM runs on the database thread, so every history read queued behind it waits until it finishes
         # and may time out. Say so first, so the timeouts that follow aren't read as a database failure
-        self.log("Warn: db_engine: Nightly maintenance is vacuuming the database to reclaim {} MB ({} MB file), history reads will wait until it finishes and may time out".format(round(free_bytes / (1024 * 1024), 1), round(size_before / (1024 * 1024), 1)))
+        self.log(
+            "Warn: db_engine: Nightly maintenance is vacuuming the database to reclaim {} MB ({} MB file), history reads will wait until it finishes and may time out. This also converts it to incremental vacuum, so it is the last full vacuum".format(
+                round(free_bytes / (1024 * 1024), 1), round(size_before / (1024 * 1024), 1)
+            )
+        )
 
         # VACUUM cannot run inside a transaction
         self.db.commit()
         isolation_level = self.db.isolation_level
         self.db.isolation_level = None
         try:
+            # Takes effect when the VACUUM rebuilds the file
+            self.db_cursor.execute("PRAGMA auto_vacuum=INCREMENTAL")
             self.db_cursor.execute("VACUUM")
         finally:
             self.db.isolation_level = isolation_level
@@ -302,6 +332,32 @@ class DatabaseEngine:
                 deleted, deleted_daily, round(size_before / (1024 * 1024), 1), round(size_after / (1024 * 1024), 1), round(time.time() - start_time, 1)
             )
         )
+        return False
+
+    def _incremental_vacuum_step(self):
+        """
+        Hand back up to INCREMENTAL_VACUUM_STEP_BYTES of free pages to the filesystem.
+
+        Returns the number of free pages still left, 0 when there is nothing more to do (or the database is
+        not in incremental mode, where PRAGMA incremental_vacuum does nothing).
+        """
+        if self._auto_vacuum_mode() != AUTO_VACUUM_INCREMENTAL:
+            return 0
+        page_size = self.db_cursor.execute("PRAGMA page_size").fetchone()[0]
+        pages = max(1, INCREMENTAL_VACUUM_STEP_BYTES // page_size)
+        # SQLite frees one page per result row, so the rows must all be read or only the first page goes
+        self.db_cursor.execute("PRAGMA incremental_vacuum({})".format(int(pages))).fetchall()
+        self._commit_db()
+        return self.db_cursor.execute("PRAGMA freelist_count").fetchone()[0]
+
+    def _auto_vacuum_mode(self):
+        """
+        The database's PRAGMA auto_vacuum setting (0 NONE, 1 FULL, 2 INCREMENTAL), or 0 if it cannot be read
+        """
+        try:
+            return self.db_cursor.execute("PRAGMA auto_vacuum").fetchone()[0]
+        except (sqlite3.DatabaseError, TypeError, IndexError):
+            return 0
 
     def _freelist_bytes(self):
         """

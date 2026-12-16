@@ -145,6 +145,8 @@ def test_db_manager(my_predbat=None):
         ("maintenance", _test_db_engine_maintenance, "Nightly prune and vacuum reclaims space"),
         ("corruption", _test_db_engine_corruption_recovery, "Quarantine only on a positive corruption verdict"),
         ("maintenance_schedule", _test_db_manager_maintenance_schedule, "Nightly maintenance runs once per night"),
+        ("incremental_vacuum", _test_db_engine_incremental_vacuum, "New databases reclaim space a small step at a time"),
+        ("vacuum_steps", _test_db_manager_vacuum_steps, "The manager steps the incremental vacuum between requests"),
         ("page_cache", _test_db_engine_page_cache, "SQLite page cache capped, results unchanged"),
         ("stop_race", _test_db_manager_stop_race, "Stop returns when the bridge thread exits before stop's signal"),
         ("bridge_closed_loop", _test_db_manager_bridge_closed_loop, "The bridge thread's last wake is safe once start()'s loop is closed"),
@@ -1106,7 +1108,9 @@ def _test_db_engine_maintenance(my_predbat=None):
 
         # A small free list must not trigger a vacuum - rewriting the file evicts a
         # database-sized amount of page cache, which is what pushes small machines to swap
-        engine._maintenance_db()
+        assert engine._auto_vacuum_mode() == 0, "A database created before this change has no auto_vacuum"
+        assert engine._maintenance_db() is False, "A database without incremental mode has no steps to take"
+        assert engine._incremental_vacuum_step() == 0, "A step on a database without incremental mode should do nothing"
         assert os.path.getsize(db_path) == size_before, "Vacuum should be skipped below the reclaim threshold"
         assert any("skipping vacuum" in m for m in mock_base.log_messages), "Skipped vacuum should be logged"
         assert not any("is vacuuming" in m for m in mock_base.log_messages), "No stall warning when the vacuum is skipped"
@@ -1125,6 +1129,11 @@ def _test_db_engine_maintenance(my_predbat=None):
         assert any("vacuumed" in m for m in mock_base.log_messages), "Maintenance should log a summary"
         assert any(m.startswith("Warn: db_engine: Nightly maintenance is vacuuming") for m in mock_base.log_messages), "A vacuum should warn before it starts that history reads will stall"
         print(f"✓ Maintenance vacuumed {size_before} -> {size_after} bytes with 200 rows intact")
+
+        # That full VACUUM converted the file, so it is the last one: later nights reclaim incrementally
+        assert engine._auto_vacuum_mode() == db_engine_module.AUTO_VACUUM_INCREMENTAL, "The full VACUUM should convert the database to incremental auto_vacuum"
+        assert any("last full vacuum" in m for m in mock_base.log_messages), "The warning should say this is the last full vacuum"
+        print("✓ The full vacuum converts an older database to incremental auto_vacuum")
         engine._close()
     finally:
         shutil.rmtree(mock_base.config_root)
@@ -1307,6 +1316,194 @@ def _test_db_engine_corruption_recovery(my_predbat=None):
         DatabaseEngine._connect = real_connect
         db_engine_module.DB_OPEN_RETRY_WAIT = original_wait
     print("=== test_db_engine_corruption_recovery PASSED ===\n")
+    return False
+
+
+def _test_db_engine_incremental_vacuum(my_predbat=None):
+    """Test that a new database uses incremental auto_vacuum and is shrunk in bounded steps, not one full rewrite"""
+    print("\n=== Testing DatabaseEngine incremental vacuum ===")
+    import db_engine as db_engine_module
+
+    original_step = db_engine_module.INCREMENTAL_VACUUM_STEP_BYTES
+    mock_base = MockBase()
+    db_path = os.path.join(mock_base.config_root, "predbat.db")
+    try:
+        engine = DatabaseEngine(mock_base, 14, db_days_daily=365)
+        assert engine._auto_vacuum_mode() == db_engine_module.AUTO_VACUUM_INCREMENTAL, "A new database should start in incremental auto_vacuum mode"
+        assert engine._incremental_vacuum_step() == 0, "A step with nothing free should report nothing left"
+        engine._close()
+        print("✓ A new database starts in incremental auto_vacuum mode")
+
+        # Reopening an existing database must not try to change its mode
+        _seed_states(db_path, [(20, "I")] * 4000 + [(1, "I")] * 200, mock_base.now_utc_real)
+        engine = DatabaseEngine(mock_base, 14, db_days_daily=365)
+        assert engine._auto_vacuum_mode() == db_engine_module.AUTO_VACUUM_INCREMENTAL, "Reopening should keep incremental mode"
+        size_before = os.path.getsize(db_path)
+
+        # Maintenance prunes but never rewrites the file: it reports that steps are due instead
+        mock_base.log_messages.clear()
+        assert engine._maintenance_db() is True, "Maintenance should report free pages left to reclaim"
+        assert os.path.getsize(db_path) == size_before, "Maintenance should not shrink the file itself"
+        assert not any("is vacuuming" in m for m in mock_base.log_messages), "No stall warning in incremental mode"
+        assert any("to reclaim incrementally" in m for m in mock_base.log_messages), "Maintenance should log what is left to reclaim"
+        free_pages = engine.db_cursor.execute("PRAGMA freelist_count").fetchone()[0]
+        assert free_pages > 20, f"Pruning should leave free pages, got {free_pages}"
+
+        # Each step hands back at most INCREMENTAL_VACUUM_STEP_BYTES
+        page_size = engine.db_cursor.execute("PRAGMA page_size").fetchone()[0]
+        db_engine_module.INCREMENTAL_VACUUM_STEP_BYTES = page_size * 10
+        try:
+            remaining = engine._incremental_vacuum_step()
+            assert remaining == free_pages - 10, f"One step should free exactly 10 pages, {free_pages} -> {remaining}"
+            steps = 1
+            while remaining:
+                remaining = engine._incremental_vacuum_step()
+                steps += 1
+                assert steps < 10000, "The incremental vacuum should finish"
+        finally:
+            db_engine_module.INCREMENTAL_VACUUM_STEP_BYTES = original_step
+
+        size_after = os.path.getsize(db_path)
+        assert size_after < size_before, f"The steps should shrink the file, {size_before} -> {size_after}"
+        assert _count_states(db_path) == 200, f"Surviving rows should be intact, got {_count_states(db_path)}"
+        assert engine._maintenance_db() is False, "With nothing pruned and nothing free, no steps are due"
+        print(f"✓ {steps} bounded steps shrank the file {size_before} -> {size_after} bytes with 200 rows intact")
+        engine._close()
+    finally:
+        db_engine_module.INCREMENTAL_VACUUM_STEP_BYTES = original_step
+        shutil.rmtree(mock_base.config_root)
+    print("=== test_db_engine_incremental_vacuum PASSED ===\n")
+    return False
+
+
+def _test_db_manager_vacuum_steps(my_predbat=None):
+    """Test that the manager runs the incremental vacuum a step at a time, serving requests in between"""
+    print("\n=== Testing DatabaseManager incremental vacuum steps ===")
+    import db_manager as db_manager_module
+
+    class SteppingEngine:
+        def __init__(self, free_pages, step_seconds=0.0):
+            self.free_pages = free_pages
+            self.step_seconds = step_seconds
+            self.steps = 0
+            self.closed = False
+
+        def _maintenance_db(self):
+            return self.free_pages > 0
+
+        def _incremental_vacuum_step(self):
+            time.sleep(self.step_seconds)
+            self.steps += 1
+            self.free_pages = max(0, self.free_pages - 1)
+            return self.free_pages
+
+        def _db_size(self):
+            return 1024 * 1024
+
+        def _get_state_db(self, entity_id):
+            return {"state": "on", "steps_done": self.steps}
+
+        def _commit_db(self):
+            pass
+
+        def _close(self):
+            self.closed = True
+
+    mock_base = MockBase()
+    try:
+        # Maintenance that leaves free pages starts the reclaim; the steps run until none are left
+        db_mgr = _make_db_manager(mock_base)
+        db_mgr.db_engine = SteppingEngine(3)
+        tz = pytz.timezone("Europe/London")
+        real_datetime = db_manager_module.datetime
+
+        class FrozenDatetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 7, 27, db_manager_module.MAINTENANCE_HOUR, 5, 0, tzinfo=tz)
+
+        db_manager_module.datetime = FrozenDatetime
+        try:
+            mock_base.local_tz = tz
+            db_mgr.run_maintenance()
+        finally:
+            db_manager_module.datetime = real_datetime
+        assert db_mgr.vacuum_pending, "Maintenance that leaves free pages should start the incremental vacuum"
+        while db_mgr.vacuum_pending:
+            db_mgr.run_vacuum_step()
+            assert db_mgr.db_engine.steps <= 3, "The vacuum should stop once nothing is left"
+        assert db_mgr.db_engine.steps == 3, f"Each free page should take one step, took {db_mgr.db_engine.steps}"
+        assert any("Incremental vacuum finished" in m for m in mock_base.log_messages), "The end of the reclaim should be logged"
+        print("✓ Maintenance starts the incremental vacuum, which steps until nothing is left")
+
+        # A failing step is logged and stops the reclaim until the next night, rather than retrying every pass
+        class FailingStepEngine(SteppingEngine):
+            def _incremental_vacuum_step(self):
+                raise sqlite3.OperationalError("database is locked")
+
+        db_mgr.db_engine = FailingStepEngine(5)
+        db_mgr.vacuum_pending = True
+        db_mgr.run_vacuum_step()
+        assert not db_mgr.vacuum_pending, "A failed step should stop the reclaim"
+        assert any("Incremental vacuum failed" in m for m in mock_base.log_messages), "A failed step should be logged"
+        print("✓ A failing step is logged and stops the reclaim")
+
+        # A step that frees nothing stops the reclaim rather than looping for ever
+        class StuckEngine(SteppingEngine):
+            def _incremental_vacuum_step(self):
+                self.steps += 1
+                return self.free_pages
+
+        db_mgr.db_engine = StuckEngine(5)
+        db_mgr.vacuum_pending = True
+        for _ in range(5):
+            if not db_mgr.vacuum_pending:
+                break
+            db_mgr.run_vacuum_step()
+        assert not db_mgr.vacuum_pending, "A step that frees nothing should stop the reclaim"
+        assert db_mgr.db_engine.steps == 2, f"The reclaim should stop on the first step that makes no progress, took {db_mgr.db_engine.steps}"
+        assert any("made no progress" in m for m in mock_base.log_messages), "A stuck reclaim should be logged"
+        print("✓ A step that frees nothing stops the reclaim")
+
+        # In the real queue loop, a request that arrives mid-reclaim is served before the reclaim finishes
+        stepping_engine = SteppingEngine(200, step_seconds=0.02)
+
+        class SteppingManager(MockDatabaseManager):
+            def start_engine(self):
+                self.db_engine = stepping_engine
+                return True
+
+        async def run_thread_test():
+            thread_mgr = _make_db_manager(mock_base, SteppingManager)
+            task = asyncio.create_task(thread_mgr.start())
+            try:
+                for _ in range(50):
+                    if thread_mgr.api_started:
+                        break
+                    await asyncio.sleep(0.1)
+                assert thread_mgr.api_started, "The manager should start with the fake engine"
+                thread_mgr.vacuum_pending = True
+                thread_mgr.sync_event.set()
+                loop = asyncio.get_event_loop()
+                started = time.monotonic()
+                state = await loop.run_in_executor(None, thread_mgr.get_state_db, "sensor.good")
+                assert state and state["state"] == "on", f"A request during the reclaim should be answered, got {state}"
+                assert time.monotonic() - started < 2.0, "A request during the reclaim should not wait for the whole reclaim"
+                assert state["steps_done"] < 200, f"The request should be served before the reclaim finishes, after {state['steps_done']} steps"
+                for _ in range(100):
+                    if not thread_mgr.vacuum_pending:
+                        break
+                    await asyncio.sleep(0.1)
+                assert not thread_mgr.vacuum_pending and stepping_engine.free_pages == 0, "The reclaim should carry on to the end"
+            finally:
+                await thread_mgr.stop()
+                await asyncio.wait_for(task, STOP_WAIT_SECONDS)
+
+        run_async(run_thread_test())
+        print("✓ Requests are served between incremental vacuum steps")
+    finally:
+        shutil.rmtree(mock_base.config_root)
+    print("=== test_db_manager_vacuum_steps PASSED ===\n")
     return False
 
 
@@ -1625,6 +1822,8 @@ def _test_db_engine_edge_cases(my_predbat=None):
         real_cursor = engine.db_cursor
         engine.db_cursor = NoAnswerCursor()
         assert engine._freelist_bytes() == 0, "No PRAGMA answer should count as nothing to reclaim"
+        assert engine._auto_vacuum_mode() == 0, "No PRAGMA answer should count as no auto_vacuum"
+        assert engine._incremental_vacuum_step() == 0, "Without a known incremental mode there is nothing to step"
         engine.db_cursor = real_cursor
         real_path = engine.db_path
         engine.db_path = os.path.join(mock_base.config_root, "missing.db")

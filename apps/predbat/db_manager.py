@@ -46,6 +46,10 @@ class DatabaseManager(ComponentBase):
         self.db_days_daily = db_days_daily
         self.engine_failed = False
         self.last_maintenance_date = None
+        # Set by nightly maintenance while free pages remain for _incremental_vacuum_step() to hand back
+        self.vacuum_pending = False
+        # Free pages left after the last step, to notice a step that frees nothing
+        self.vacuum_remaining = None
         self.db_queue = []
         self.queue_id = 0
         self.queue_results = {}
@@ -132,6 +136,11 @@ class DatabaseManager(ComponentBase):
 
         while not self.api_stop:
             if not self.db_queue:
+                if self.vacuum_pending:
+                    # One small step per pass, so any request that arrives meanwhile is served before the next
+                    self.run_vacuum_step()
+                    await asyncio.sleep(0)
+                    continue
                 await self.wait_for_work()
                 self.run_maintenance()
                 continue
@@ -215,7 +224,7 @@ class DatabaseManager(ComponentBase):
 
     def run_maintenance(self):
         """
-        Run the nightly prune and vacuum once per day, in the small hours.
+        Run the nightly prune once per day, in the small hours, and start any incremental vacuum it leaves.
 
         Called from the queue loop so it can never run alongside another database
         operation on the same connection.
@@ -225,10 +234,36 @@ class DatabaseManager(ComponentBase):
             return
         self.last_maintenance_date = now.date()
         try:
-            self.db_engine._maintenance_db()
+            self.vacuum_pending = bool(self.db_engine._maintenance_db())
         except Exception as e:
             self.log("Error: db_manager: Nightly maintenance failed: {}".format(e))
             self.log("Error: " + traceback.format_exc())
+
+    def run_vacuum_step(self):
+        """
+        Hand back one small chunk of the database's free space, until none is left.
+
+        A failure stops the reclaim until the next night's maintenance rather than retrying it on every pass.
+        """
+        try:
+            remaining = self.db_engine._incremental_vacuum_step()
+        except Exception as e:
+            self.vacuum_pending = False
+            self.vacuum_remaining = None
+            self.log("Error: db_manager: Incremental vacuum failed: {}".format(e))
+            self.log("Error: " + traceback.format_exc())
+            return
+        if remaining and self.vacuum_remaining is not None and remaining >= self.vacuum_remaining:
+            # A step that frees nothing would otherwise be retried on every pass for ever
+            self.vacuum_pending = False
+            self.vacuum_remaining = None
+            self.log("Warn: db_manager: Incremental vacuum made no progress, {} free pages left until the next nightly maintenance".format(remaining))
+            return
+        self.vacuum_remaining = remaining
+        if not remaining:
+            self.vacuum_pending = False
+            self.vacuum_remaining = None
+            self.log("Info: db_manager: Incremental vacuum finished, database is {} MB".format(round(self.db_engine._db_size() / (1024 * 1024), 1)))
 
     def send_via_ipc(self, command, info, expect_response=False):
         """

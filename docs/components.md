@@ -69,6 +69,8 @@ Stores and manages all historical data for Predbat, including energy usage, sens
 | `db_days` | Integer | No | 30 | `db_days` | Number of days of historical data to keep in the database |
 | `db_days_daily` | Integer | No | 365 | `db_days_daily` | Number of days to keep daily-summary rows, which are exempt from `db_days`. Pruned during nightly maintenance |
 
+Nightly maintenance runs at 03:00 local time. It deletes expired rows, then hands the freed space back to the filesystem a few MB at a time, between other database requests, so history reads aren't held up. A database created by an older version of Predbat can't do this until it has been converted, which happens the first time maintenance finds at least 256 MB to reclaim. That conversion is one full rewrite of the file, and history reads wait until it finishes (a warning is logged first); after it, the database never needs a full rewrite again.
+
 ---
 
 ### Home Assistant Interface (ha)
