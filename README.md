@@ -6,7 +6,7 @@
 
 ## About this fork
 
-This is a personal fork of [springfall2008/batpred](https://github.com/springfall2008/batpred), currently based on upstream v10.0.6 and kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream.
+This is a personal fork of [springfall2008/batpred](https://github.com/springfall2008/batpred), currently based on upstream v10.0.6 plus main up to dd5e38c and kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream.
 
 ### Additions on top of upstream
 

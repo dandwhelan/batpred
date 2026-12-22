@@ -703,14 +703,32 @@ class Plan:
 
     def dynamic_load_car_is_octopus(self, car_n):
         """
-        Whether car_n's slots were built by Octopus Intelligent charging (load_octopus_slots() marks them).
+        Whether car_n is an Octopus Intelligent car: its slots were built by Octopus Intelligent charging
+        (load_octopus_slots() marks them), or it is on Intelligent (car_on_octopus_intelligent()) with no
+        dispatch listed this cycle.
 
-        Only those are ever cancelled. Predbat-led charging is a different mechanism: Predbat itself
+        Only those slots are ever cancelled. Predbat-led charging is a different mechanism: Predbat itself
         decides when the car charges and its car_charging_slot sensor drives the charger, so cancelling
-        a slot would stop the very charge the check is waiting to see.
+        a slot would stop the very charge the check is waiting to see. A car on Intelligent never has
+        Predbat-led slots (fetch_sensor_data_car_planning() skips it), so between its dispatches it is
+        still an Octopus car - otherwise, with octopus_intelligent_trust_slots Off, a cycle with no slots
+        listed would store it as trusted and the next dispatch would start trusted (#6820).
         """
         slots = self.car_charging_slots[car_n] if car_n < len(self.car_charging_slots) else []
-        return any(slot.get("octopus", False) for slot in slots)
+        return any(slot.get("octopus", False) for slot in slots) or (not slots and self.car_on_octopus_intelligent(car_n))
+
+    def car_on_octopus_intelligent(self, car_n):
+        """
+        Whether car_n is on Octopus Intelligent: octopus_intelligent_charging is on and the car has an
+        octopus_intelligent_slot entity of its own, as fetch_sensor_data_cars() reads them.
+        """
+        if not self.octopus_intelligent_charging:
+            return False
+        iog_entities = self.get_arg("octopus_intelligent_slot", indirect=False)
+        if iog_entities and not isinstance(iog_entities, list):
+            iog_entities = [iog_entities]
+        iog_entities = iog_entities or []
+        return car_n < len(iog_entities) and bool(iog_entities[car_n])
 
     def dynamic_load_car_trusted_by_default(self, car_n):
         """
@@ -1156,11 +1174,7 @@ class Plan:
         if not self.octopus_intelligent_trust_slots and self.octopus_intelligent_dynamic and self.octopus_intelligent_charging and not self.car_energy_reported_load:
             # Only cars on Octopus Intelligent (with a slot sensor of their own, as fetch_sensor_data_cars()
             # reads them) have Intelligent slots to distrust
-            iog_entities = self.get_arg("octopus_intelligent_slot", indirect=False)
-            if iog_entities and not isinstance(iog_entities, list):
-                iog_entities = [iog_entities]
-            iog_entities = iog_entities or []
-            cars = [car_n for car_n in range(self.num_cars) if car_n < len(iog_entities) and iog_entities[car_n] and car_n not in self.dynamic_load_car_sensors]
+            cars = [car_n for car_n in range(self.num_cars) if self.car_on_octopus_intelligent(car_n) and car_n not in self.dynamic_load_car_sensors]
         if cars != self.dynamic_load_car_warned:
             if cars:
                 self.log("Warn: octopus_intelligent_trust_slots is Off but car(s) {} have no car_charging_now sensor and are outside the CT clamp, so their Intelligent slots will never be trusted".format(cars))
@@ -4107,12 +4121,6 @@ class Plan:
 
         return best_export, best_start, best_metric, best_cost, best_soc_min, best_soc_min_minute, best_keep, best_cycle, best_carbon, best_import, best_metric_plan
 
-    def window_sort_func(self, window):
-        """
-        Helper sort index function
-        """
-        return float(window["key"])
-
     def window_sort_func_start(self, window):
         """
         Helper sort index function
@@ -4198,7 +4206,7 @@ class Plan:
                 else:
                     average_export = 0
                 window_start = window["start"]
-                sort_key = "%04.2f_%04.2f_%04d_c%02d" % (5000 - average, 5000 - average_export, 9999 - window_start, id)
+                sort_key = (False, -average, -dp2(average_export), -window_start, "c%02d" % id)
                 window_sort.append(sort_key)
                 window_links[sort_key] = {}
                 window_links[sort_key]["type"] = "c"
@@ -4213,7 +4221,7 @@ class Plan:
                         average += dp1(carbon_intensity * self.carbon_metric / 1000.0)
                     average += self.metric_self_sufficiency
                     average = dp2(average)  # Round to nearest 0.01 penny to avoid too many bands
-                    sort_key = "%04.2f_%04.2f_%04d_cf%02d" % (5000 - average, 5000 - average_export, 9999 - window_start, id)
+                    sort_key = (False, -average, -dp2(average_export), -window_start, "cf%02d" % id)
                     window_sort.append(sort_key)
                     window_links[sort_key] = {}
                     window_links[sort_key]["type"] = "cf"
@@ -4242,10 +4250,7 @@ class Plan:
                 else:
                     average_import = 0
                 window_start = window["start"]
-                sort_key = "%04.2f_%04.2f_%04d_d%02d" % (5000 - average, 5000 - average_import, 9999 - window_start, id)
-                if not self.calculate_export_first:
-                    # Push export last if first is not set
-                    sort_key = "zz_" + sort_key
+                sort_key = (not self.calculate_export_first, -average, -dp2(average_import), -window_start, "d%02d" % id)
                 window_sort.append(sort_key)
                 window_links[sort_key] = {}
                 window_links[sort_key]["type"] = "d"
@@ -4264,10 +4269,7 @@ class Plan:
                             carbon_intensity = self.carbon_intensity.get(window["start"] - self.minutes_now, 0)
                             average += dp1(carbon_intensity * self.carbon_metric / 1000.0)
                         average = dp2(average)  # Round to nearest 0.01 penny to avoid too many bands
-                        sort_key = "%04.2f_%04.2f_%04d_df%02d" % (5000 - average, 5000 - average_import, 9999 - window_start, id)
-                        if not self.calculate_export_first:
-                            # Push export last if first is not set
-                            sort_key = "zz_" + sort_key
+                        sort_key = (not self.calculate_export_first, -average, -dp2(average_import), -window_start, "df%02d" % id)
                         window_sort.append(sort_key)
                         window_links[sort_key] = {}
                         window_links[sort_key]["type"] = "df"
@@ -4325,20 +4327,7 @@ class Plan:
         """
         Sort the charge windows by highest price first, return a list of window IDs
         """
-        window_with_id = clone_windows(windows)
-        wid = 0
-        for window in window_with_id:
-            window["id"] = wid
-            if reverse_time:
-                window["key"] = "%04.2f%02d" % (5000 - window["average"], 999 - window["id"])
-            else:
-                window["key"] = "%04.2f%02d" % (5000 - window["average"], window["id"])
-            wid += 1
-        window_with_id.sort(key=self.window_sort_func)
-        id_list = []
-        for window in window_with_id:
-            id_list.append(window["id"])
-        return id_list
+        return sorted(range(len(windows)), key=lambda index: (-dp2(windows[index]["average"]), -index if reverse_time else index))
 
     def discard_unused_charge_slots(self, charge_limit_best, charge_window_best, reserve):
         """

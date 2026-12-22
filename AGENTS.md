@@ -143,7 +143,7 @@ When adding a new doc page, add it to `mkdocs.yml`. The published site at <https
 
 ## Fork-Specific Notes
 
-This repository is a personal fork of `springfall2008/batpred` (currently based on upstream v10.0.6). The fork is kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream as PRs. Fork changes on top of upstream:
+This repository is a personal fork of `springfall2008/batpred` (currently based on upstream v10.0.6 plus main up to dd5e38c). The fork is kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream as PRs. Fork changes on top of upstream:
 
 - **Database fixes** (`db_engine.py`, `db_manager.py`, `ha.py`) - history for entities with no state change in the window, `db_primary` records only entities Predbat tracks, prune cut-off format, `db_days_daily` retention, nightly prune + conditional VACUUM, corruption retry/quarantine only on positive evidence, runtime connection recovery, incremental vacuum in small steps. Offered upstream as springfall2008/batpred#6675 (branch `upstream-pr/database-fixes`), with the incremental vacuum stacked on it (`feat/db-incremental-vacuum`). `remove_entity_db()`/`remove_state()` belong to the Octopus feature below, not to that PR.
 - **Octopus Intelligent** (`octopus.py`) - completed dispatches stay priced after a device is suspended or Predbat restarts, follow the plugged-in car, remove a deregistered device's entities, record refused saving-session joins, configurable API refresh intervals (`octopus_api_*_refresh_minutes`), dispatch status banner on the classic Plan page.
