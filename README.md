@@ -6,20 +6,20 @@
 
 ## About this fork
 
-This is a personal fork of [springfall2008/batpred](https://github.com/springfall2008/batpred), currently based on upstream v10.0.0 and kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream.
+This is a personal fork of [springfall2008/batpred](https://github.com/springfall2008/batpred), currently based on upstream v10.0.6 and kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream.
 
 ### Additions on top of upstream
 
-* **Database fixes** - correct history for entities that rarely change, `db_primary` records only the entities Predbat uses, daily rows expire after `db_days_daily`, nightly prune and VACUUM, and a damaged database is only replaced on positive evidence of damage
+* **Database fixes** - correct history for entities that rarely change, `db_primary` records only the entities Predbat uses, daily rows expire after `db_days_daily`, nightly prune with space reclaimed in small steps, and a damaged database is only replaced on positive evidence of damage
 * **Octopus Intelligent** - completed dispatches stay priced after a device is suspended or Predbat restarts, slots follow the plugged-in car, stale device entities are removed, refused saving-session joins are recorded, configurable API refresh intervals and a dispatch status banner on the Plan page
 * **Compare yesterday** - replay yesterday's actual usage on every tariff
 * **Plan archive** - look back at past plans and comparison runs
-* **Faster** history processing (~11% per cycle) and debug dump loading (~20%)
+* **Faster** history processing (~11% per cycle)
 * **Annual heat-pump comparison** and an EDF/E.ON annual tariff catalogue
 
 ### Fork-based releases and self-update
 
-This fork publishes its own GitHub releases (versioned `v720.x.y`, kept above upstream's numbering) via a release workflow that derives the tag from `THIS_VERSION` in `apps/predbat/predbat.py` on push to `main`. Predbat's built-in updater points at this fork, so installations tracking this repository self-update from these releases.
+This fork publishes its own GitHub releases (versioned `v721.x.y`, kept above upstream's numbering) via a release workflow that derives the tag from `THIS_VERSION` in `apps/predbat/predbat.py` on push to `main`. Predbat's built-in updater points at this fork, so installations tracking this repository self-update from these releases.
 
 ### Fork agent docs
 

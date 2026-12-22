@@ -7,491 +7,836 @@
 # pylint: disable=consider-using-f-string
 # pylint: disable=line-too-long
 # pylint: disable=attribute-defined-outside-init
-# fmt: on
+"""
+Behaviour-class tests for the branches of fetch_sensor_data(): the alert feed hand-off, the iBoost sensor
+read and smart plan, the Octopus saving/free and Axle session change detection that forces a replan, the
+import/export rate source selection (fixed URL, metric entity, Energi Data Service, Strømligning, the basic
+fallback), the gas and carbon intensity reads, the load source bands, and the change-detection tail.
 
-"""Unit tests for Fetch.fetch_sensor_data(), the main data ingest entry point.
-
-fetch_sensor_data() is ~400 lines that turn apps.yaml configuration and Home Assistant history
-into every input the optimiser consumes - load, import/export/PV history, energy rates, car
-charging slots, alerts and today's cost so far. It had no test calling it: several existing
-tests instead re-implement pieces of its logic ("Simulate the octopus intelligent slot
-processing from fetch_sensor_data"), which means a bug introduced here leaves those copies
-green.
-
-These tests drive the real function against the shared PredBat fixture with a history provider
-that returns well-formed cumulative series, and assert on the state it leaves behind. Every
-test restores the fixture's configuration afterwards so later tests in the run are unaffected.
+Every date fixture derives from the component's own clock (my_predbat.midnight_utc), never from a hardcoded
+weekday name (the wave-0 lesson, PR #6627). Every monkeypatch is undone by the _run_fetch() harness's finally
+block, so the tests stay order-independent (#5079). No network: every rate source is fed from a seeded entity
+or a patched method.
 """
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
-from tests.test_infra import reset_inverter
+# Args that select the load source or read history; the harness pops them before each run so every run
+# starts from a known load source, whatever the fixture's default args hold.
+LOAD_SOURCE_ARGS = ("load_today", "load_forecast", "ge_cloud_data", "load_power", "load_ml_enable", "load_ml_source", "iboost_energy_today", "battery_temperature_history", "import_today", "export_today", "pv_today")
 
-# A daily-cumulative sensor's increment per minute, chosen so the totals are easy to reason about
-DEFAULT_SERIES_RATES = {
-    "sensor.load_today": 0.005,
-    "sensor.import_today": 0.004,
-    "sensor.export_today": 0.002,
-    "sensor.pv_today": 0.003,
-}
+# Args that select an import/export/gas rate source; the harness pops them too, so each rate-source test
+# exercises exactly the source it configures.
+RATE_SOURCE_ARGS = (
+    "rates_import_octopus_url",
+    "metric_octopus_import",
+    "metric_energidataservice_import",
+    "metric_stromligning_import_today",
+    "metric_stromligning_import_tomorrow",
+    "rates_export_octopus_url",
+    "metric_octopus_export",
+    "metric_energidataservice_export",
+    "metric_stromligning_export_today",
+    "metric_stromligning_export_tomorrow",
+    "rates_import",
+    "rates_export",
+    "metric_octopus_gas",
+    "rates_gas",
+    "carbon_intensity",
+    # URL sources the fixture's default args carry: popped so no run reaches the network
+    "octopus_free_url",
+    "futurerate_url",
+)
 
-# Value returned for any entity without an explicit cumulative rate (power sensors, temperatures)
-DEFAULT_FLAT_STATE = 250.0
+
+class _AlertFeedStub:
+    """Stand-in for the alert_feed component: records each process_alerts() call and returns a fixed outcome."""
+
+    def __init__(self, alerts, keep):
+        """Hold the outcome process_alerts() returns and the list its calls are recorded in."""
+        self.alerts = alerts
+        self.keep = keep
+        self.calls = []
+
+    def process_alerts(self, minutes_now, midnight_utc, testing=False):
+        """Record the clock the fetch passed and return the configured alerts and keep floors."""
+        self.calls.append((minutes_now, midnight_utc))
+        return self.alerts, self.keep
 
 
-class FetchFixture:
-    """Configures the shared PredBat fixture for a fetch_sensor_data run and restores it after.
+class _Components:
+    """Minimal components registry: get_component() returns the stub held under each name, None for any other."""
 
-    The fixture object is shared across the whole test run, so anything mutated here - apps.yaml
-    arguments, the history provider, the manual override state - has to be put back. Using a
-    context manager keeps that guaranteed even when an assertion fails part way through.
+    def __init__(self, **components):
+        """Hold the components by their registry name."""
+        self._components = components
+
+    def get_component(self, name):
+        """The component registered under name, None for any other."""
+        return self._components.get(name)
+
+
+def _iso(my_predbat, **kwargs):
+    """An ISO timestamp kwargs after the fixture's midnight, derived from the component's own clock."""
+    return (my_predbat.midnight_utc + timedelta(**kwargs)).isoformat()
+
+
+def _check(failed, condition, message):
+    """Print OK/ERROR for a single assertion and accumulate the failure count."""
+    if condition:
+        return failed
+    print("ERROR: {}".format(message))
+    return failed + 1
+
+
+def _cumulative_history(my_predbat, state_at):
+    """A cumulative kWh history of 5-minute records, from 30 days back to the fixture's now."""
+    history = []
+    start = my_predbat.midnight_utc - timedelta(days=29)
+    count = 0
+    while start + timedelta(minutes=count) <= my_predbat.now_utc:
+        when = start + timedelta(minutes=count)
+        history.append({"state": state_at(count), "last_updated": when.isoformat(), "attributes": {"unit_of_measurement": "kWh"}})
+        count += 5
+    return history
+
+
+def _run_fetch(my_predbat, args=None, save=False, logs=None, statuses=None, patches=None, history=None, watch=(), runs=1, call=None):
     """
+    Run the real fetch_sensor_data() runs times and return its (force_replan per run, watched attributes).
 
-    def __init__(self, my_predbat, args=None, series_rates=None, flat_state=DEFAULT_FLAT_STATE, history_days=2, history_step=5):
-        """Record the configuration this run needs on top of the fixture defaults."""
-        self.base = my_predbat
-        self.extra_args = dict(args or {})
-        self.series_rates = dict(DEFAULT_SERIES_RATES)
-        if series_rates is not None:
-            self.series_rates.update(series_rates)
-        self.flat_state = flat_state
-        self.history_days = history_days
-        # 5-minute samples match PREDICT_STEP, so per-step deltas are real rather than interpolated
-        self.history_step = history_step
-        self.history_calls = []
-
-    def build_history(self, entity_id):
-        """Return a Home Assistant style history series for one entity.
-
-        Sensors named in ``series_rates`` get a daily-cumulative kWh series that resets at
-        midnight, as a real energy sensor reports. Everything else gets a flat reading, which is
-        what the power and temperature sensors in the default apps.yaml need.
-        """
-        per_minute = self.series_rates.get(entity_id)
-        # End the series at the harness clock, which create_predbat pins to noon
-        # (FIXTURE_MINUTES_NOW), rather than the machine's. fetch_sensor_data reads the tail of this
-        # history against that pinned clock, so a series built from the wall clock leaves the most
-        # recent prediction step empty whenever the machine is behind noon - load_last_period then
-        # comes back 0 and the test failed every morning and passed every afternoon.
-        now = self.base.now_utc
-        step = self.history_step
-        records = []
-        for back in range(self.history_days * 24 * 60 // step, -1, -1):
-            stamp = now - timedelta(minutes=back * step)
-            if per_minute is None:
-                state = self.flat_state
-            else:
-                state = round(per_minute * (stamp.hour * 60 + stamp.minute), 4)
-            records.append({"state": str(state), "last_updated": stamp.strftime("%Y-%m-%dT%H:%M:%S%z")})
-        return [records]
-
-    def __enter__(self):
-        """Apply the test configuration and install the history provider."""
-        base = self.base
-        self.saved_args = base.args.copy()
-        self.saved_get_history = base.ha_interface.get_history
-        self.saved_manual_soc_keep = getattr(base, "manual_soc_keep", {})
-        self.saved_alert_active_keep = getattr(base, "alert_active_keep", {})
-
-        for key in ("load_today", "import_today", "export_today", "pv_today"):
-            base.args[key] = "sensor." + key
-        base.args.update(self.extra_args)
-
-        def get_history(entity_id, days=30, now=None):
-            """Serve history for any entity, recording which ones were asked for."""
-            self.history_calls.append(entity_id)
-            if entity_id == "predbat.status":
-                return [[{"state": "idle", "last_changed": datetime.now()}]]
-            return self.build_history(entity_id)
-
-        base.ha_interface.get_history = get_history
-        # Keep the Octopus free-session lookup off the network; the suite fails any test that reaches it
-        self.saved_download_free = base.__dict__.get("download_octopus_free")
-        base.download_octopus_free = lambda url: []
-        reset_inverter(base)
-        return base
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        """Put the fixture back exactly as it was found."""
-        self.base.args = self.saved_args
-        self.base.ha_interface.get_history = self.saved_get_history
-        self.base.manual_soc_keep = self.saved_manual_soc_keep
-        self.base.alert_active_keep = self.saved_alert_active_keep
-        if self.saved_download_free is None:
-            self.base.__dict__.pop("download_octopus_free", None)
-        else:
-            self.base.download_octopus_free = self.saved_download_free
-        return False
-
-
-FLAT_IMPORT_RATE = 20.0
-FLAT_EXPORT_RATE = 5.0
-
-# A two-band import tariff with a cheap overnight window, plus a flat export rate
-BANDED_RATES_ARGS = {
-    "rates_import": [
-        {"start": "00:00:00", "end": "05:00:00", "rate": 7.5},
-        {"start": "05:00:00", "end": "00:00:00", "rate": 30.0},
-    ],
-    "rates_export": [{"rate": FLAT_EXPORT_RATE}],
-}
-
-FLAT_RATES_ARGS = {
-    "rates_import": [{"rate": FLAT_IMPORT_RATE}],
-    "rates_export": [{"rate": FLAT_EXPORT_RATE}],
-}
-
-
-def _test_reads_energy_history(my_predbat):
-    """The load, import, export and PV sensors are turned into per-minute series."""
-    print("Test: fetch_sensor_data reads the energy history sensors")
-    with FetchFixture(my_predbat, args=FLAT_RATES_ARGS) as base:
-        base.fetch_sensor_data()
-
-        for name, data in (("load_minutes", base.load_minutes), ("import_today", base.import_today), ("export_today", base.export_today), ("pv_today", base.pv_today)):
-            if not data:
-                print("ERROR: {} was not populated".format(name))
-                return 1
-            if 0 not in data:
-                print("ERROR: {} has no reading for minute 0".format(name))
-                return 1
-
-        if base.load_minutes_age < 1:
-            print("ERROR: expected at least a day of load history, got {}".format(base.load_minutes_age))
-            return 1
-
-        # The series increments 0.005 kWh per minute, so consumption so far today tracks the clock
-        expected_now = 0.005 * base.minutes_now
-        if abs(base.load_minutes_now - expected_now) > 0.5:
-            print("ERROR: expected about {} kWh used today, got {}".format(round(expected_now, 2), base.load_minutes_now))
-            return 1
-
-        # load_last_period is an hourly rate derived from the last prediction step
-        if base.load_last_period <= 0:
-            print("ERROR: expected a positive recent load rate, got {}".format(base.load_last_period))
-            return 1
-    return 0
-
-
-def _test_builds_rates(my_predbat):
-    """Configured import and export rates are expanded across the whole forecast window."""
-    print("Test: fetch_sensor_data expands the configured rates")
-    with FetchFixture(my_predbat, args=BANDED_RATES_ARGS) as base:
-        base.fetch_sensor_data()
-
-        if not base.rate_import or not base.rate_export:
-            print("ERROR: rates were not built")
-            return 1
-        # Rates must cover the whole planning horizon, not just today
-        if len(base.rate_import) < base.forecast_minutes:
-            print("ERROR: import rates cover {} minutes, need {}".format(len(base.rate_import), base.forecast_minutes))
-            return 1
-
-        # The overnight band is cheap, the daytime band is not
-        overnight = base.rate_import.get(2 * 60)
-        daytime = base.rate_import.get(12 * 60)
-        if overnight != 7.5:
-            print("ERROR: expected the 7.5p overnight rate at 02:00, got {}".format(overnight))
-            return 1
-        if daytime != 30.0:
-            print("ERROR: expected the 30p day rate at 12:00, got {}".format(daytime))
-            return 1
-        if base.rate_export.get(12 * 60) != FLAT_EXPORT_RATE:
-            print("ERROR: expected a flat {}p export rate, got {}".format(FLAT_EXPORT_RATE, base.rate_export.get(12 * 60)))
-            return 1
-
-        # The cheap band must be picked up as a charging opportunity
-        if not base.low_rates:
-            print("ERROR: no low rate windows were found for a two-band tariff")
-            return 1
-        cheapest = min(window["average"] for window in base.low_rates)
-        if cheapest > 7.5:
-            print("ERROR: the cheap overnight band was not found, cheapest window is {}".format(cheapest))
-            return 1
-    return 0
-
-
-def _test_flat_rate_windows_are_uniform(my_predbat):
-    """A flat tariff still yields windows, but none of them is cheaper than any other.
-
-    The window search always slices the horizon up; what distinguishes a flat tariff is that
-    every slice prices the same, so there is no cheap slot for the optimiser to prefer.
+    The fixture's default args are stripped of every source-selecting key first, so each run exercises exactly
+    the sources the test configures. history maps entity ids to record lists for the get_history_wrapper patch;
+    entities not listed have no history. patches replaces instance attributes for the run (method stubs included)
+    and watch names instance attributes captured after the last run, before the restore. call, when given, is run
+    instead of fetch_sensor_data() with the instance as its argument, and its result is what each run records - for
+    a test that drives a whole update_pred() cycle on the same setup. Everything is restored
+    by the finally block, so the instance is left exactly as it was found. The __dict__ restore is shallow:
+    nested objects a seeded run mutates in place (e.g. days_previous) are not restored; ha_interface.dummy_items
+    now is, from an explicit snapshot, so a raise mid-run cannot leak seeded entities into later sub-tests.
     """
-    print("Test: a flat tariff yields uniformly priced windows")
-    with FetchFixture(my_predbat, args=FLAT_RATES_ARGS) as base:
-        base.fetch_sensor_data()
+    saved_state = dict(my_predbat.__dict__)
+    saved_args = dict(my_predbat.args)
+    saved_items = dict(my_predbat.ha_interface.dummy_items)
+    watched = {}
+    replans = []
+    history = history or {}
 
-        if not base.rate_import:
-            print("ERROR: rates were not built")
-            return 1
-        if base.rate_import.get(2 * 60) != FLAT_IMPORT_RATE or base.rate_import.get(14 * 60) != FLAT_IMPORT_RATE:
-            print("ERROR: expected the same rate all day, got {} and {}".format(base.rate_import.get(2 * 60), base.rate_import.get(14 * 60)))
-            return 1
-        if not base.low_rates:
-            print("ERROR: expected the horizon to be sliced into windows")
-            return 1
+    def fake_history(entity_id=None, days=None, **kwargs):
+        """The seeded history for entity_id, empty for any other entity."""
+        records = history.get(entity_id)
+        return [records] if records else []
 
-        averages = {round(window["average"], 4) for window in base.low_rates}
-        if averages != {FLAT_IMPORT_RATE}:
-            print("ERROR: expected every window at {}p, got {}".format(FLAT_IMPORT_RATE, sorted(averages)))
-            return 1
-    return 0
-
-
-def _test_cost_today_so_far(my_predbat):
-    """Today's cost so far is derived from the import/export history and the rates."""
-    print("Test: fetch_sensor_data computes today's cost so far")
-    with FetchFixture(my_predbat, args=FLAT_RATES_ARGS) as base:
-        base.fetch_sensor_data()
-
-        # Imported 0.004 kWh/min at 20p, exported 0.002 kWh/min at 5p, over the elapsed day
-        imported = 0.004 * base.minutes_now
-        exported = 0.002 * base.minutes_now
-        expected = imported * FLAT_IMPORT_RATE - exported * FLAT_EXPORT_RATE
-
-        if base.cost_today_sofar <= 0:
-            print("ERROR: expected a positive cost so far, got {}".format(base.cost_today_sofar))
-            return 1
-        # A wide tolerance: the sampled series is interpolated onto per-minute data
-        if abs(base.cost_today_sofar - expected) > max(abs(expected) * 0.25, 10.0):
-            print("ERROR: expected roughly {}p, got {}p".format(round(expected, 1), round(base.cost_today_sofar, 1)))
-            return 1
-    return 0
+    try:
+        for key in LOAD_SOURCE_ARGS + RATE_SOURCE_ARGS:
+            my_predbat.args.pop(key, None)
+        if args:
+            my_predbat.args.update(args)
+        if patches:
+            for name, value in patches.items():
+                setattr(my_predbat, name, value)
+        my_predbat.get_history_wrapper = fake_history
+        if logs is not None:
+            my_predbat.log = lambda message, *a, **k: logs.append(str(message))
+        if statuses is not None:
+            my_predbat.record_status = lambda message, **k: statuses.append(message)
+        for _ in range(runs):
+            replans.append(call(my_predbat) if call else my_predbat.fetch_sensor_data(save=save))
+        for name in watch:
+            watched[name] = my_predbat.__dict__[name] if name in my_predbat.__dict__ else None
+    finally:
+        my_predbat.args.clear()
+        my_predbat.args.update(saved_args)
+        my_predbat.ha_interface.dummy_items.clear()
+        my_predbat.ha_interface.dummy_items.update(saved_items)
+        for name in [name for name in my_predbat.__dict__ if name not in saved_state]:
+            delattr(my_predbat, name)
+        my_predbat.__dict__.update(saved_state)
+    return replans, watched
 
 
-def _test_import_only_cost_is_higher(my_predbat):
-    """Export earnings reduce today's cost, so removing them raises it."""
-    print("Test: export earnings offset today's cost")
-    with FetchFixture(my_predbat, args=FLAT_RATES_ARGS) as base:
-        base.fetch_sensor_data()
-        cost_with_export = base.cost_today_sofar
-
-    # The same run with nothing exported must cost more
-    with FetchFixture(my_predbat, args=FLAT_RATES_ARGS, series_rates={"sensor.export_today": 0.0}) as base:
-        base.fetch_sensor_data()
-        cost_without_export = base.cost_today_sofar
-
-    if cost_without_export <= cost_with_export:
-        print("ERROR: expected a higher cost without export earnings: {} vs {}".format(cost_without_export, cost_with_export))
-        return 1
-    return 0
-
-
-def _test_missing_rates_records_error(my_predbat):
-    """With no rate source configured the run reports an error rather than silently continuing."""
-    print("Test: fetch_sensor_data reports missing import rates")
-    with FetchFixture(my_predbat, args={"rates_export": [{"rate": FLAT_EXPORT_RATE}]}) as base:
-        base.had_errors = False
-        base.fetch_sensor_data()
-
-        if base.rate_import:
-            print("ERROR: import rates were built from nothing, got {} entries".format(len(base.rate_import)))
-            return 1
-        if not base.had_errors:
-            print("ERROR: a missing import rate source should be recorded as an error")
-            return 1
-    return 0
-
-
-def _test_manual_soc_keep_merged(my_predbat):
-    """A manual SOC keep floor is merged into the active keep used by the planner."""
-    print("Test: fetch_sensor_data merges the manual SOC keep floor")
-    with FetchFixture(my_predbat, args=FLAT_RATES_ARGS) as base:
-        base.alert_active_keep = {}
-        base.manual_soc_keep = {}
-        base.fetch_sensor_data()
-        if base.all_active_keep:
-            print("ERROR: expected no active keep without alerts or a manual floor")
-            return 1
-
-        base.manual_soc_keep = {60: 4.0, 120: 6.0}
-        base.fetch_sensor_data()
-        if base.all_active_keep.get(60) != 4.0 or base.all_active_keep.get(120) != 6.0:
-            print("ERROR: the manual keep floor was not merged, got {}".format(base.all_active_keep))
-            return 1
-    return 0
-
-
-def _test_alert_keep_takes_the_higher_floor(my_predbat):
-    """Where an alert and a manual floor overlap, the higher of the two wins."""
-    print("Test: the active keep floor takes the larger of alert and manual values")
-    with FetchFixture(my_predbat, args=FLAT_RATES_ARGS) as base:
-        base.alert_active_keep = {}
-        base.manual_soc_keep = {}
-        base.fetch_sensor_data()
-
-        # Inject an alert-derived floor that the next run must combine with the manual one.
-        # process_alerts only overwrites alert_active_keep when an alert feed component is
-        # configured, so with none present this stands in for a live weather alert.
-        base.alert_active_keep = {60: 8.0, 180: 2.0}
-        base.manual_soc_keep = {60: 4.0, 180: 5.0}
-        base.fetch_sensor_data()
-
-        if base.all_active_keep.get(60) != 8.0:
-            print("ERROR: expected the larger alert floor of 8.0 at minute 60, got {}".format(base.all_active_keep.get(60)))
-            return 1
-        if base.all_active_keep.get(180) != 5.0:
-            print("ERROR: expected the larger manual floor of 5.0 at minute 180, got {}".format(base.all_active_keep.get(180)))
-            return 1
-        # The merge must not mutate the alert data it copied from
-        if base.alert_active_keep.get(180) != 2.0:
-            print("ERROR: the alert keep data was mutated by the merge, got {}".format(base.alert_active_keep))
-            return 1
-    return 0
-
-
-def _test_state_is_reset_between_runs(my_predbat):
-    """Each run rebuilds its collections rather than accumulating across cycles.
-
-    fetch_sensor_data runs every 5 minutes for the life of the process, so anything it appends to
-    without clearing first would grow without bound.
+def test_fetch_sensor_data(my_predbat):
     """
-    print("Test: fetch_sensor_data resets its state on every run")
-    with FetchFixture(my_predbat, args=BANDED_RATES_ARGS) as base:
-        base.fetch_sensor_data()
-        first = {
-            "rate_slots": len(base.rate_slots),
-            "low_rates": len(base.low_rates),
-            "high_export_rates": len(base.high_export_rates),
-            "load_forecast_array": len(base.load_forecast_array),
-            "octopus_slots": len(base.octopus_slots),
-        }
-
-        base.fetch_sensor_data()
-        second = {
-            "rate_slots": len(base.rate_slots),
-            "low_rates": len(base.low_rates),
-            "high_export_rates": len(base.high_export_rates),
-            "load_forecast_array": len(base.load_forecast_array),
-            "octopus_slots": len(base.octopus_slots),
-        }
-
-        if first != second:
-            print("ERROR: collections grew between identical runs: {} then {}".format(first, second))
-            return 1
-
-        # One slot list per car, rebuilt each run
-        if len(base.octopus_slots) != base.num_cars:
-            print("ERROR: expected {} car slot lists, got {}".format(base.num_cars, len(base.octopus_slots)))
-            return 1
-    return 0
-
-
-def _test_iboost_energy_today(my_predbat):
-    """An iBoost energy sensor is read into today's iBoost total."""
-    print("Test: fetch_sensor_data reads the iBoost energy sensor")
-    args = dict(FLAT_RATES_ARGS)
-    args["iboost_energy_today"] = "sensor.iboost_energy_today"
-    with FetchFixture(my_predbat, args=args, series_rates={"sensor.iboost_energy_today": 0.001}) as base:
-        base.iboost_today = 0
-        base.fetch_sensor_data()
-
-        if not base.iboost_energy_today:
-            print("ERROR: the iBoost energy series was not read")
-            return 1
-        expected = 0.001 * base.minutes_now
-        if abs(base.iboost_today - expected) > max(expected * 0.25, 0.5):
-            print("ERROR: expected about {} kWh of iBoost energy today, got {}".format(round(expected, 2), base.iboost_today))
-            return 1
-    return 0
-
-
-def _test_battery_temperature_history(my_predbat):
-    """A battery temperature sensor produces both history and a forward prediction."""
-    print("Test: fetch_sensor_data reads and forecasts battery temperature")
-    args = dict(FLAT_RATES_ARGS)
-    args["battery_temperature"] = "sensor.battery_temperature"
-    with FetchFixture(my_predbat, args=args, flat_state=12.0) as base:
-        base.fetch_sensor_data()
-
-        if not base.battery_temperature_history:
-            print("ERROR: no battery temperature history was read")
-            return 1
-        if abs(base.battery_temperature_history.get(0, 0) - 12.0) > 0.5:
-            print("ERROR: expected 12C now, got {}".format(base.battery_temperature_history.get(0)))
-            return 1
-        if not base.battery_temperature_prediction:
-            print("ERROR: no forward battery temperature prediction was produced")
-            return 1
-    return 0
-
-
-def _test_load_forecast_array(my_predbat):
-    """The extra load forecast is assembled into the array the planner consumes."""
-    print("Test: fetch_sensor_data assembles the load forecast")
-    with FetchFixture(my_predbat, args=FLAT_RATES_ARGS) as base:
-        base.fetch_sensor_data()
-
-        # load_forecast and its array are always rebuilt, even when no forecast source is set
-        if not isinstance(base.load_forecast, dict):
-            print("ERROR: expected a load forecast dict, got {}".format(type(base.load_forecast)))
-            return 1
-        if not isinstance(base.load_forecast_array, list):
-            print("ERROR: expected a load forecast array, got {}".format(type(base.load_forecast_array)))
-            return 1
-    return 0
-
-
-def _test_history_is_actually_queried(my_predbat):
-    """The configured sensors really are read, rather than defaults being used."""
-    print("Test: fetch_sensor_data queries the configured sensors")
-    fixture = FetchFixture(my_predbat, args=FLAT_RATES_ARGS)
-    with fixture as base:
-        base.fetch_sensor_data()
-
-    for entity_id in ("sensor.load_today", "sensor.import_today", "sensor.export_today", "sensor.pv_today"):
-        if entity_id not in fixture.history_calls:
-            print("ERROR: {} was never queried, calls were {}".format(entity_id, sorted(set(fixture.history_calls))))
-            return 1
-    return 0
-
-
-def test_fetch_sensor_data(my_predbat=None):
-    """Run the fetch_sensor_data test suite, returning non-zero if any sub-test failed."""
-    sub_tests = [
-        ("energy_history", _test_reads_energy_history, "Energy history sensors"),
-        ("rates", _test_builds_rates, "Rate expansion and low rate windows"),
-        ("flat_rates", _test_flat_rate_windows_are_uniform, "Flat tariff windows are uniform"),
-        ("cost_today", _test_cost_today_so_far, "Today's cost so far"),
-        ("export_offsets_cost", _test_import_only_cost_is_higher, "Export earnings offset cost"),
-        ("missing_rates", _test_missing_rates_records_error, "Missing import rates reported"),
-        ("manual_keep", _test_manual_soc_keep_merged, "Manual SOC keep merged"),
-        ("alert_keep", _test_alert_keep_takes_the_higher_floor, "Alert and manual keep merge"),
-        ("state_reset", _test_state_is_reset_between_runs, "State reset between runs"),
-        ("iboost", _test_iboost_energy_today, "iBoost energy today"),
-        ("battery_temperature", _test_battery_temperature_history, "Battery temperature history"),
-        ("load_forecast", _test_load_forecast_array, "Load forecast assembly"),
-        ("history_queried", _test_history_is_actually_queried, "Configured sensors queried"),
-    ]
-
-    print("\n" + "=" * 70)
-    print("FETCH SENSOR DATA TEST SUITE")
-    print("=" * 70)
-
+    Runner for the fetch_sensor_data() behaviour-class tests: alerts, iBoost, change detection,
+    import/export rate sources, gas and carbon, load bands and the change-detection tail.
+    """
+    print("**** Running fetch_sensor_data behaviour tests ****")
     failed = 0
-    passed = 0
+    failed += _test_alerts(my_predbat)
+    failed += _test_iboost(my_predbat)
+    failed += _test_change_detection(my_predbat)
+    failed += _test_import_rate_sources(my_predbat)
+    failed += _test_import_rates_lost(my_predbat)
+    failed += _test_import_rates_lost_cycles(my_predbat)
+    failed += _test_import_rates_lost_recovery(my_predbat)
+    failed += _test_import_free_slot_plans(my_predbat)
+    failed += _test_export_rate_sources(my_predbat)
+    failed += _test_export_rates_lost(my_predbat)
+    failed += _test_gas_and_carbon(my_predbat)
+    failed += _test_load_bands(my_predbat)
+    failed += _test_tail_bands(my_predbat)
+    if failed:
+        print("**** Some fetch_sensor_data behaviour tests FAILED ****")
+    else:
+        print("**** All fetch_sensor_data behaviour tests PASSED ****")
+    return failed
 
-    for test_name, test_func, test_desc in sub_tests:
-        print("\n[{}] {}".format(test_name, test_desc))
-        print("-" * 70)
-        try:
-            test_result = test_func(my_predbat)
-        except Exception as e:
-            import traceback
 
-            traceback.print_exc()
-            print("✗ FAILED: {} raised {}".format(test_name, e))
-            failed += 1
-            continue
+def _test_alerts(my_predbat):
+    """
+    The alert feed component's processed alerts become self.alerts/self.alert_active_keep, and
+    combine_active_keep() carries the alert keep floors into all_active_keep - the state the optimiser reads.
+    """
+    failed = 0
+    print("*** Test: the alert feed component's alerts reach self.alerts and all_active_keep ***")
+    alerts = [{"event": "Wind warning", "severity": "Severe"}]
+    keep = {my_predbat.minutes_now: 100.0}
+    stub = _AlertFeedStub(alerts, keep)
 
-        if test_result:
-            print("✗ FAILED: {}".format(test_name))
-            failed += 1
-        else:
-            print("✓ PASSED: {}".format(test_name))
-            passed += 1
+    _replans, watched = _run_fetch(my_predbat, args={"load_today": "sensor.load_today_test"}, patches={"components": _Components(alert_feed=stub)}, watch=("alerts", "alert_active_keep", "all_active_keep"))
 
-    print("\n" + "=" * 70)
-    print("FETCH SENSOR DATA RESULTS: {} passed, {} failed".format(passed, failed))
-    print("=" * 70)
+    failed = _check(failed, watched["alerts"] == alerts, "self.alerts should hold the alert feed's alerts, got {!r}".format(watched["alerts"]))
+    failed = _check(failed, watched["alert_active_keep"] == keep, "self.alert_active_keep should hold the alert feed's keep floors, got {!r}".format(watched["alert_active_keep"]))
+    failed = _check(failed, stub.calls == [(my_predbat.minutes_now, my_predbat.midnight_utc)], "process_alerts should be called with the fetch's clock, got {!r}".format(stub.calls))
+    failed = _check(failed, watched["all_active_keep"].get(my_predbat.minutes_now) == 100.0, "combine_active_keep should carry the alert keep floor into all_active_keep, got {!r}".format(watched["all_active_keep"]))
+
+    # No components at all: the fetch completes and the alert feed is not asked again
+    _run_fetch(my_predbat, args={"load_today": "sensor.load_today_test"}, patches={"components": None})
+    failed = _check(failed, len(stub.calls) == 1, "no components: the alert feed must not be asked again, got {!r}".format(stub.calls))
+
+    return failed
+
+
+def _test_iboost(my_predbat):
+    """
+    The iboost_energy_today sensor's history sets iboost_today when the reading is at least a day old, and an
+    enabled iBoost without solar/charging control gets a smart plan.
+    """
+    failed = 0
+    print("*** Test: iBoost sensor read and smart plan ***")
+
+    history = {"sensor.iboost_energy_today_test": _cumulative_history(my_predbat, lambda count: count / 60.0)}
+    logs = []
+    _replans, watched = _run_fetch(
+        my_predbat,
+        args={"load_today": "sensor.load_today_test", "iboost_energy_today": "sensor.iboost_energy_today_test", "iboost_enable": True},
+        save=False,
+        logs=logs,
+        patches={"iboost_enable": True, "iboost_solar": False, "iboost_charging": False},
+        history=history,
+        watch=("iboost_energy_today", "iboost_today", "iboost_plan"),
+    )
+
+    failed = _check(failed, bool(watched["iboost_energy_today"]), "the iboost_energy_today sensor history should be read, got {!r}".format(watched["iboost_energy_today"]))
+    failed = _check(failed, isinstance(watched["iboost_today"], float) and watched["iboost_today"] > 0, "the sensor reading is a day old, so iboost_today should be today's iBoost energy, got {!r}".format(watched["iboost_today"]))
+    failed = _check(failed, any("iBoost energy today from sensor reads" in line for line in logs), "the iboost sensor read should be logged, got {!r}".format(logs[:20]))
+    failed = _check(failed, isinstance(watched["iboost_plan"], list), "an enabled iBoost without solar/charging should get a smart plan, got {!r}".format(watched["iboost_plan"]))
+    failed = _check(failed, any("iBoost iboost_solar False" in line for line in logs), "the iBoost plan should be logged, got {!r}".format(logs[:20]))
+
+    return failed
+
+
+def _test_change_detection(my_predbat):
+    """
+    Saving slot, free slot and Axle session changes each force a replan on the cycle they appear, and a stable
+    second cycle with the same entities forces none - the change detection at the tail of fetch_sensor_data().
+    """
+    failed = 0
+    print("*** Test: Octopus saving/free and Axle session change detection forces a replan ***")
+
+    ha = my_predbat.ha_interface
+    ha.dummy_items["event.predbat_saving_test"] = {"state": "off", "joined_events": [{"start": _iso(my_predbat, hours=16, minutes=30), "end": _iso(my_predbat, hours=17, minutes=30), "octopoints_per_kwh": 576}]}
+    ha.dummy_items["sensor.predbat_free_test"] = {"state": "off", "events": [{"start": _iso(my_predbat, hours=18, minutes=30), "end": _iso(my_predbat, hours=19, minutes=30)}]}
+    ha.dummy_items["sensor.predbat_axle_test"] = {"state": "off", "event_current": [{"start_time": _iso(my_predbat, hours=20), "end_time": _iso(my_predbat, hours=21), "import_export": "import", "pence_per_kwh": 5}]}
+    args = {"load_today": "sensor.load_today_test", "octopus_saving_session": "event.predbat_saving_test", "octopus_free_session": "sensor.predbat_free_test", "axle_session": "sensor.predbat_axle_test"}
+
+    logs = []
+    replans, watched = _run_fetch(my_predbat, args=args, save=False, logs=logs, runs=2, watch=("octopus_saving_slots", "octopus_free_slots", "axle_sessions"))
+
+    failed = _check(failed, replans[0] is True, "first cycle with new saving/free/Axle sessions should force a replan, got {!r}".format(replans[0]))
+    failed = _check(failed, replans[1] is False, "a stable second cycle should force no replan, got {!r}".format(replans[1]))
+    failed = _check(failed, sum("Octopus saving slots changed from" in line for line in logs) == 1, "the saving slot change should be logged exactly once: {!r}".format(logs))
+    failed = _check(failed, sum("Octopus free slots changed from" in line for line in logs) == 1, "the free slot change should be logged exactly once: {!r}".format(logs))
+    failed = _check(failed, sum("Axle sessions changed from" in line for line in logs) == 1, "the Axle session change should be logged exactly once: {!r}".format(logs))
+
+    # The fetched sessions themselves: the joined saving session carries the rate the octopoints convert to
+    # (576 octopoints/kWh over the default 8 octopoints/penny), the free session and the Axle event are kept
+    failed = _check(failed, len(watched["octopus_saving_slots"]) == 1 and watched["octopus_saving_slots"][0]["rate"] == 72.0, "the joined saving session should become one 72.0 p/kWh slot, got {!r}".format(watched["octopus_saving_slots"]))
+    failed = _check(failed, len(watched["octopus_free_slots"]) == 1 and watched["octopus_free_slots"][0]["rate"] == 0, "the free session should become one free slot, got {!r}".format(watched["octopus_free_slots"]))
+    failed = _check(failed, len(watched["axle_sessions"]) == 1, "the Axle event should be kept, got {!r}".format(watched["axle_sessions"]))
+
+    # Clean up the entities this test added, so later tests on the same instance see a clean store
+    for entity_id in ("event.predbat_saving_test", "sensor.predbat_free_test", "sensor.predbat_axle_test"):
+        ha.dummy_items.pop(entity_id, None)
+
+    return failed
+
+
+def _test_import_rate_sources(my_predbat):
+    """
+    The import rate source selection: a fixed URL is downloaded, a misconfigured metric entity is reported,
+    Energi Data Service and Strømligning entities are read, and with no source at all the fetch reports the
+    missing import rates.
+    """
+    failed = 0
+    print("*** Test: import rate source selection ***")
+    ha = my_predbat.ha_interface
+    load_args = {"load_today": "sensor.load_today_test"}
+
+    # A fixed URL: the fetch downloads the rates from it and builds rate_import from what comes back
+    downloaded = []
+
+    def fake_download(url):
+        """Record the URL the fetch asked for and return a fixed per-minute rate dict."""
+        downloaded.append(url)
+        return {0: 15.5, 30: 16.25}
+
+    logs = []
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, rates_import_octopus_url="https://example.invalid/import"), save=False, logs=logs, patches={"download_octopus_rates": fake_download}, watch=("rate_import",))
+    failed = _check(failed, downloaded == ["https://example.invalid/import"], "the fetch should download the configured import URL, got {!r}".format(downloaded))
+    failed = _check(failed, any("Downloading import rates directly from URL" in line for line in logs), "the URL download should be logged: {!r}".format(logs[:20]))
+    failed = _check(failed, watched["rate_import"].get(0) == 15.5 and watched["rate_import"].get(30) == 16.25, "rate_import should hold the downloaded rates, got minute 0 {!r} / 30 {!r}".format(watched["rate_import"].get(0), watched["rate_import"].get(30)))
+
+    # A misconfigured metric entity: no rates can be read, and the fetch reports them as missing
+    ha.dummy_items["sensor.metric_octopus_import_broken"] = {"state": "15.5"}
+    statuses = []
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, metric_octopus_import="sensor.metric_octopus_import_broken"), save=False, statuses=statuses, watch=("rate_import",))
+    failed = _check(failed, any("metric_octopus_import not set correctly" in status for status in statuses), "a misconfigured metric_octopus_import should be recorded as an error, got {!r}".format(statuses))
+    failed = _check(failed, watched["rate_import"] == {}, "a misconfigured metric_octopus_import with no basic rates should leave no import rates, got {!r}".format(watched["rate_import"]))
+    failed = _check(failed, any("No import rate data provided" in status for status in statuses), "no import rate source should be recorded as an error, got {!r}".format(statuses))
+    ha.dummy_items.pop("sensor.metric_octopus_import_broken", None)
+
+    # A working metric entity: the rates are read from its rates attribute and flow to rate_import
+    ha.dummy_items["sensor.metric_octopus_import"] = {"state": "on", "rates": [{"value_inc_vat": 25.5, "valid_from": _iso(my_predbat, hours=0), "valid_to": _iso(my_predbat, hours=1)}]}
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, metric_octopus_import="sensor.metric_octopus_import"), save=False, watch=("rate_import",))
+    failed = _check(failed, watched["rate_import"].get(0) == 25.5, "the metric_octopus_import rate should reach minute 0, got {!r}".format(watched["rate_import"].get(0)))
+    ha.dummy_items.pop("sensor.metric_octopus_import", None)
+
+    # Energi Data Service: today's rates are read from the entity's raw_today attribute (use_cent keeps
+    # the prices in pence rather than scaling pounds to pence)
+    ha.dummy_items["sensor.edf_rates"] = {"state": "on", "use_cent": True, "raw_today": [{"hour": _iso(my_predbat, hours=0), "price": 20.0}, {"hour": _iso(my_predbat, hours=1), "price": 25.0}]}
+    statuses = []
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, metric_energidataservice_import="sensor.edf_rates"), save=False, statuses=statuses, watch=("rate_import",))
+    failed = _check(failed, watched["rate_import"].get(0) == 20.0, "the Energi Data Service rate should reach minute 0, got {!r}".format(watched["rate_import"].get(0)))
+    failed = _check(failed, not any("metric_energidataservice_import not set correctly" in status for status in statuses), "a working Energi Data Service entity should record no error, got {!r}".format(statuses))
+
+    # ... and an entity with no rate data is reported
+    ha.dummy_items["sensor.edf_rates_broken"] = {"state": "on"}
+    statuses = []
+    _run_fetch(my_predbat, args=dict(load_args, metric_energidataservice_import="sensor.edf_rates_broken"), save=False, statuses=statuses)
+    failed = _check(failed, any("metric_energidataservice_import not set correctly" in status for status in statuses), "an empty Energi Data Service entity should be recorded as an error, got {!r}".format(statuses))
+    ha.dummy_items.pop("sensor.edf_rates", None)
+    ha.dummy_items.pop("sensor.edf_rates_broken", None)
+
+    # Strømligning: today's prices are read from the entity's prices_today attribute
+    ha.dummy_items["sensor.stromligning_today"] = {"state": "on", "prices_today": [{"price": 30.0, "start": _iso(my_predbat, hours=0), "end": _iso(my_predbat, hours=1)}]}
+    statuses = []
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, metric_stromligning_import_today="sensor.stromligning_today"), save=False, statuses=statuses, watch=("rate_import",))
+    failed = _check(failed, watched["rate_import"].get(0) == 30.0, "the Strømligning rate should reach minute 0, got {!r}".format(watched["rate_import"].get(0)))
+
+    # ... and an entity with no price data is reported
+    ha.dummy_items["sensor.stromligning_today_broken"] = {"state": "on"}
+    statuses = []
+    _run_fetch(my_predbat, args=dict(load_args, metric_stromligning_import_today="sensor.stromligning_today_broken"), save=False, statuses=statuses)
+    failed = _check(failed, any("metric_stromligning_import sensors not set correctly" in status for status in statuses), "empty Strømligning entities should be recorded as an error, got {!r}".format(statuses))
+    ha.dummy_items.pop("sensor.stromligning_today", None)
+    ha.dummy_items.pop("sensor.stromligning_today_broken", None)
+
+    return failed
+
+
+def _test_import_rates_lost(my_predbat):
+    """
+    #6813: when a running Predbat loses its import rate source (a component's rate sensor gone after an HA restart),
+    the previous cycle's rate_min/rate_max/rate_average must not survive, or plan_once()'s "Import rates are all
+    zero" guard never fires and the plan prices every import minute at 0 while still being paid to export.
+    """
+    failed = 0
+    print("*** Test: losing the import rate source clears the stale rate stats (#6813) ***")
+    ha = my_predbat.ha_interface
+    args = {"load_today": "sensor.load_today_test", "metric_octopus_import": "sensor.metric_octopus_import_lost", "rates_export": [{"rate": 13.0}]}
+    derived = ("rate_min_minute", "rate_max_minute", "rate_import_base")
+    kept = ("rate_min_base", "rate_max_base", "rate_min_forward")
+    watch = ("rate_import", "rate_min", "rate_max", "rate_average", "rate_import_tariff_max", "rate_export") + derived + kept
+
+    # A working rate sensor sets the stats, as on the cycles before the restart
+    ha.dummy_items["sensor.metric_octopus_import_lost"] = {"state": "on", "rates": [{"value_inc_vat": 25.81, "valid_from": _iso(my_predbat, hours=0), "valid_to": _iso(my_predbat, hours=48)}]}
+    _replans, watched = _run_fetch(my_predbat, args=args, save=False, watch=watch)
+    failed = _check(failed, watched["rate_max"] == 25.81 and watched["rate_min"] == 25.81, "a working import rate sensor should set rate_min/rate_max to its rate, got {!r}/{!r}".format(watched["rate_min"], watched["rate_max"]))
+    failed = _check(
+        failed,
+        watched["rate_max_base"] == 25.81 and bool(watched["rate_import_base"]) and bool(watched["rate_min_forward"]),
+        "a working import rate sensor should build the base and forward terms, got max_base {!r}".format(watched["rate_max_base"]),
+    )
+
+    # The sensor comes back without its rates attribute, on an instance still holding the last cycle's stats
+    ha.dummy_items["sensor.metric_octopus_import_lost"] = {"state": "on"}
+    statuses = []
+    stale = {
+        "rate_min": 7.0,
+        "rate_max": 25.81,
+        "rate_average": 15.0,
+        "rate_import_tariff_max": 25.81,
+        "rate_min_minute": 1650,
+        "rate_max_minute": 990,
+        "rate_min_base": 7.0,
+        "rate_max_base": 25.81,
+        "rate_import_base": {my_predbat.minutes_now: 25.81},
+        "rate_min_forward": {my_predbat.minutes_now: 7.0},
+    }
+    _replans, watched = _run_fetch(my_predbat, args=args, save=False, statuses=statuses, patches=stale, watch=watch)
+    ha.dummy_items.pop("sensor.metric_octopus_import_lost", None)
+
+    failed = _check(failed, any("No import rate data provided" in status for status in statuses), "the lost import rates should be recorded as an error, got {!r}".format(statuses))
+    failed = _check(failed, watched["rate_import"] == {}, "with the rate sensor empty there should be no import rates, got {!r}".format(watched["rate_import"]))
+    failed = _check(failed, bool(watched["rate_export"]), "the manual export rates should still load, got {!r}".format(watched["rate_export"]))
+    failed = _check(
+        failed,
+        watched["rate_min"] == 0 and watched["rate_max"] == 0 and watched["rate_average"] == 0,
+        "with no import rates the stale stats must be cleared so the all-zero guard fires, got min {!r} max {!r} average {!r}".format(watched["rate_min"], watched["rate_max"], watched["rate_average"]),
+    )
+    failed = _check(failed, watched["rate_import_tariff_max"] == 0, "with no import rates rate_import_tariff_max must be cleared too, got {!r}".format(watched["rate_import_tariff_max"]))
+    for name in derived:
+        failed = _check(failed, not watched[name], "with no import rates {} must be back to its startup value, got {!r}".format(name, watched[name]))
+    # The replacement-cost terms keep the last good tariff: the next cycle's load_octopus_slots() and battery_value_rate() read them
+    for name in kept:
+        failed = _check(failed, watched[name] == stale[name], "with no import rates {} must keep the last good tariff's value {!r}, got {!r}".format(name, stale[name], watched[name]))
+
+    return failed
+
+
+def _test_import_rates_lost_recovery(my_predbat):
+    """
+    #6813, the cycles either side of the gap: across rates, rates lost, rates back, (1) the lost cycle still values a
+    stored kWh at the last good tariff's replacement cost rather than dropping to the export floor, and (2) the first
+    cycle with the rates back reaches fetch_sensor_data_cars() - where load_octopus_slots() prices dispatch chunks at
+    rate_min_base/rate_max_base while rate_import is still the lost cycle's empty table - with the last good base rates,
+    not 0, so an Intelligent car plan published on that cycle is not priced at 0p.
+    """
+    failed = 0
+    print("*** Test: the cycles either side of a lost import rate source keep the last good base rates (#6813) ***")
+    ha = my_predbat.ha_interface
+    sensor = "sensor.metric_octopus_import_recovery"
+    args = {"load_today": "sensor.load_today_test", "metric_octopus_import": sensor, "rates_export": [{"rate": 13.0}]}
+    priced = {"state": "on", "rates": [{"value_inc_vat": 25.81, "valid_from": _iso(my_predbat, hours=0), "valid_to": _iso(my_predbat, hours=48)}]}
+    lost = {"state": "on"}
+
+    def three_fetches(predbat):
+        """Run fetch_sensor_data() once per sensor state; record what the car fetch saw and the battery value after each."""
+        cars_seen = []
+        results = []
+        original_cars = predbat.fetch_sensor_data_cars
+
+        def recording_cars(save=True):
+            """Record the rate state load_octopus_slots() prices dispatch chunks on, then run the real car fetch."""
+            cars_seen.append({"import_minutes": len(predbat.rate_import), "rate_min_base": predbat.rate_min_base, "rate_max_base": predbat.rate_max_base})
+            return original_cars(save=save)
+
+        predbat.fetch_sensor_data_cars = recording_cars
+        for state in (priced, lost, priced):
+            ha.dummy_items[sensor] = dict(state)
+            predbat.fetch_sensor_data(save=False)
+            results.append({"rate_import": len(predbat.rate_import), "battery_value": predbat.battery_value_rate(predbat.minutes_now)})
+        return {"cars": cars_seen, "results": results}
+
+    try:
+        runs, _watched = _run_fetch(my_predbat, args=args, call=three_fetches)
+    finally:
+        ha.dummy_items.pop(sensor, None)
+    cars = runs[0]["cars"]
+    working, lost_cycle, back = runs[0]["results"]
+
+    failed = _check(failed, working["rate_import"] > 0 and lost_cycle["rate_import"] == 0 and back["rate_import"] > 0, "the import table should be built, lost, then rebuilt, got {!r}".format(runs[0]["results"]))
+    failed = _check(
+        failed,
+        lost_cycle["battery_value"] == working["battery_value"],
+        "the lost cycle should value a stored kWh at the last good tariff ({!r}), not the export floor, got {!r}".format(working["battery_value"], lost_cycle["battery_value"]),
+    )
+    failed = _check(failed, len(cars) == 3, "fetch_sensor_data_cars should run once per cycle, got {!r}".format(cars))
+    if len(cars) == 3:
+        failed = _check(failed, cars[2]["import_minutes"] == 0, "the recovery cycle's car fetch runs before the rates are rebuilt, so rate_import is still empty, got {!r}".format(cars[2]))
+        failed = _check(
+            failed,
+            cars[2]["rate_min_base"] == 25.81 and cars[2]["rate_max_base"] == 25.81,
+            "the recovery cycle's car fetch should price dispatch chunks on the last good base rates, not 0, got {!r}".format(cars[2]),
+        )
+
+    return failed
+
+
+def _cycle_stubs(my_predbat, plans, executes):
+    """
+    Instance patches that let update_pred() run a whole cycle around the real fetch_sensor_data(): the clock, config,
+    inverter reads and persistence are stubbed, the optimiser records the import rates it was asked to plan on (in
+    plans) and execute_plan records each call (in executes) - the only route by which the plan issues a charge or export
+    command, so executes staying empty proves no plan-driven command was sent. It is not the only inverter write in a
+    cycle: plan_once() calls fetch_inverter_data(), whose update_status() writes scheduled_charge_enable before the rates
+    guard, and that read is stubbed here.
+    """
+
+    def fake_calculate_plan(recompute=True, debug_mode=False, publish=True):
+        """Stand-in for the optimiser: record the import rates it plans on and mark the plan valid."""
+        plans.append({"recompute": recompute, "rate_min": my_predbat.rate_min, "rate_max": my_predbat.rate_max, "import_minutes": len(my_predbat.rate_import)})
+        my_predbat.plan_valid = True
+        my_predbat.plan_last_updated = my_predbat.now_utc
+        return recompute
+
+    def fake_execute_plan():
+        """Stand-in for execute_plan: record the call (the cycle would write to the inverter here)."""
+        executes.append(len(my_predbat.rate_import))
+        return ("Demand", "")
+
+    def noop(*args, **kwargs):
+        """Stub for a step that has no bearing on the rates."""
+        return None
+
+    return {
+        "update_time": noop,
+        "save_current_config": noop,
+        "download_predbat_releases": noop,
+        "fetch_config_options": noop,
+        "fetch_inverter_data": lambda *args, **kwargs: True,
+        "check_export_more_solar_effective": noop,
+        "log_replay_inverter": noop,
+        "dynamic_load": lambda *args, **kwargs: False,
+        "calculate_plan": fake_calculate_plan,
+        "update_saving_session_plan": noop,
+        "save_plan_if_changed": noop,
+        "publish_rate_and_threshold": noop,
+        "publish_rate_overrides": noop,
+        "execute_plan": fake_execute_plan,
+        "save_execution_state": noop,
+        "_post_run_bookkeeping": noop,
+        "plan_valid": False,
+        "plan_last_updated": None,
+        "calculate_plan_every": 10,
+        "rate_min": 0,
+        "rate_max": 0,
+    }
+
+
+def _test_import_rates_lost_cycles(my_predbat):
+    """
+    #6813 end to end, over three update_pred() cycles with a fixed 13p export tariff: (1) the import rate sensor works,
+    so the cycle plans and executes; (2) the sensor loses its rates, as after an HA restart, and the cycle must refuse
+    to plan and must not reach execute_plan - so the previous cycle's rate stats cannot drive a forced export; (3) the
+    rates return and the next cycle plans and executes again, with no restart. Before the fix, cycle 2 planned on an
+    empty import table (every import minute free) and executed the result.
+    """
+    failed = 0
+    print("*** Test: three cycles - rates, rates lost, rates back - no inverter command on the lost cycle (#6813) ***")
+    ha = my_predbat.ha_interface
+    sensor = "sensor.metric_octopus_import_cycles"
+    args = {"load_today": "sensor.load_today_test", "metric_octopus_import": sensor, "rates_export": [{"rate": 13.0}]}
+    priced = {"state": "on", "rates": [{"value_inc_vat": 25.81, "valid_from": _iso(my_predbat, hours=0), "valid_to": _iso(my_predbat, hours=48)}]}
+    lost = {"state": "on"}
+    plans = []
+    executes = []
+
+    def three_cycles(predbat):
+        """Run one update_pred() cycle per sensor state and record what each cycle planned and executed."""
+        results = []
+        for state in (priced, lost, priced):
+            ha.dummy_items[sensor] = dict(state)
+            plans_before, executes_before = len(plans), len(executes)
+            outcome = predbat.update_pred(scheduled=True)
+            results.append(
+                {
+                    "outcome": outcome,
+                    "plans": plans[plans_before:],
+                    "executes": len(executes) - executes_before,
+                    "rate_min": predbat.rate_min,
+                    "rate_max": predbat.rate_max,
+                    "rate_export_max": predbat.rate_export_max,
+                }
+            )
+        return results
+
+    statuses = []
+    try:
+        runs, _watched = _run_fetch(my_predbat, args=args, statuses=statuses, patches=_cycle_stubs(my_predbat, plans, executes), call=three_cycles)
+    finally:
+        ha.dummy_items.pop(sensor, None)
+    working, lost_cycle, back = runs[0]
+
+    failed = _check(failed, working["outcome"] == {"recomputed": True, "executed": True}, "cycle 1 (rates): the plan should be computed and executed, got {!r}".format(working["outcome"]))
+    failed = _check(failed, working["executes"] == 1, "cycle 1 (rates): execute_plan should run once, got {}".format(working["executes"]))
+    failed = _check(failed, working["plans"] and working["plans"][0]["rate_max"] == 25.81 and working["plans"][0]["import_minutes"] > 0, "cycle 1 (rates): the plan should see the 25.81p tariff, got {!r}".format(working["plans"]))
+    failed = _check(failed, working["rate_export_max"] == 13.0, "the fixed 13p export tariff should load, got {!r}".format(working["rate_export_max"]))
+
+    failed = _check(failed, lost_cycle["outcome"] is None, "cycle 2 (rates lost): update_pred should refuse to plan, got {!r}".format(lost_cycle["outcome"]))
+    failed = _check(failed, not lost_cycle["plans"], "cycle 2 (rates lost): the optimiser must not run on an empty import table, got {!r}".format(lost_cycle["plans"]))
+    failed = _check(failed, lost_cycle["executes"] == 0, "cycle 2 (rates lost): execute_plan must not run, so no export command can be sent, got {} calls".format(lost_cycle["executes"]))
+    failed = _check(failed, lost_cycle["rate_min"] == 0 and lost_cycle["rate_max"] == 0, "cycle 2 (rates lost): the previous cycle's rate_min/rate_max must not survive, got {!r}/{!r}".format(lost_cycle["rate_min"], lost_cycle["rate_max"]))
+    failed = _check(failed, any("Import rates are all zero" in status for status in statuses), "cycle 2 (rates lost): the refusal should be recorded, got {!r}".format(statuses))
+
+    failed = _check(failed, back and back["outcome"] is not None and back["outcome"].get("executed") is True, "cycle 3 (rates back): planning and execution should resume without a restart, got {!r}".format(back["outcome"]))
+    failed = _check(failed, back["executes"] >= 1, "cycle 3 (rates back): execute_plan should run again, got {}".format(back["executes"]))
+    failed = _check(failed, back["plans"] and back["plans"][-1]["rate_max"] == 25.81 and back["plans"][-1]["import_minutes"] > 0, "cycle 3 (rates back): the plan should see the 25.81p tariff again, got {!r}".format(back["plans"]))
+
+    return failed
+
+
+def _test_import_free_slot_plans(my_predbat):
+    """
+    A genuinely free import slot is not missing data: a 0p slot inside an otherwise priced tariff leaves rate_min at 0
+    but rate_max above it, so plan_once()'s all-zero guard passes and the cycle plans and executes with the free
+    minutes priced at 0. Only an empty import table (or an all-zero tariff) stops the plan.
+    """
+    failed = 0
+    print("*** Test: a published 0p import slot still plans, unlike a lost rate source (#6813) ***")
+    ha = my_predbat.ha_interface
+    sensor = "sensor.metric_octopus_import_free_slot"
+    args = {"load_today": "sensor.load_today_test", "metric_octopus_import": sensor, "rates_export": [{"rate": 13.0}]}
+    free_start = my_predbat.minutes_now - my_predbat.minutes_now % 30
+    free_end = free_start + 120
+    ha.dummy_items[sensor] = {
+        "state": "on",
+        "rates": [
+            {"value_inc_vat": 25.81, "valid_from": _iso(my_predbat, hours=-1), "valid_to": _iso(my_predbat, minutes=free_start)},
+            {"value_inc_vat": 0.0, "valid_from": _iso(my_predbat, minutes=free_start), "valid_to": _iso(my_predbat, minutes=free_end)},
+            {"value_inc_vat": 25.81, "valid_from": _iso(my_predbat, minutes=free_end), "valid_to": _iso(my_predbat, hours=48)},
+        ],
+    }
+    plans = []
+    executes = []
+    statuses = []
+    try:
+        runs, watched = _run_fetch(
+            my_predbat, args=args, statuses=statuses, patches=_cycle_stubs(my_predbat, plans, executes), call=lambda predbat: predbat.update_pred(scheduled=True), watch=("rate_import", "rate_min", "rate_max")
+        )
+    finally:
+        ha.dummy_items.pop(sensor, None)
+    rate_import = watched["rate_import"] or {}
+
+    failed = _check(failed, watched["rate_min"] == 0 and watched["rate_max"] == 25.81, "a 0p slot in a priced tariff should give rate_min 0 and rate_max 25.81, got {!r}/{!r}".format(watched["rate_min"], watched["rate_max"]))
+    failed = _check(failed, rate_import.get(free_start + 30) == 0 and rate_import.get(free_end + 30) == 25.81, "the free slot should be in the import table at 0p, got {!r} in the slot, {!r} after".format(rate_import.get(free_start + 30), rate_import.get(free_end + 30)))
+    failed = _check(failed, runs[0] == {"recomputed": True, "executed": True}, "a free slot is real data, so the cycle should plan and execute, got {!r}".format(runs[0]))
+    failed = _check(failed, len(executes) == 1, "execute_plan should run once, got {}".format(len(executes)))
+    failed = _check(failed, not any("Import rates are all zero" in status for status in statuses), "the all-zero guard must not fire on a single free slot, got {!r}".format(statuses))
+
+    return failed
+
+
+def _test_export_rates_lost(my_predbat):
+    """
+    The export side of #6813 does not go stale: when a running Predbat loses its export rate source, the fallback
+    basic_rates() call builds an all-zero table even with no rates_export configured, so rate_scan_export() rescans it
+    and the previous tariff's export stats and battery_value_rate()'s export terms (rate_export_max_forward,
+    rate_export_min_base) are replaced by zeros. This pins that: if the fallback ever returned an empty table, the
+    stats would survive from the last cycle, as the import ones did.
+    """
+    failed = 0
+    print("*** Test: losing the export rate source rescans a zero export table, leaving no stale export stats (#6813) ***")
+    ha = my_predbat.ha_interface
+    args = {"load_today": "sensor.load_today_test", "metric_octopus_export": "sensor.metric_octopus_export_lost", "rates_import": [{"rate": 20.0}]}
+    watch = ("rate_import", "rate_export", "rate_export_min", "rate_export_max", "rate_export_average", "rate_export_max_forward", "rate_export_min_base")
+
+    # A working rate sensor sets the stats, as on the cycles before the restart
+    ha.dummy_items["sensor.metric_octopus_export_lost"] = {"state": "on", "rates": [{"value_inc_vat": 15.0, "valid_from": _iso(my_predbat, hours=0), "valid_to": _iso(my_predbat, hours=48)}]}
+    _replans, watched = _run_fetch(my_predbat, args=args, save=False, watch=watch)
+    failed = _check(failed, watched["rate_export_max"] == 15.0 and watched["rate_export_min"] == 15.0, "a working export rate sensor should set rate_export_min/rate_export_max to its rate, got {!r}/{!r}".format(watched["rate_export_min"], watched["rate_export_max"]))
+    failed = _check(failed, bool(watched["rate_export_max_forward"]) and watched["rate_export_min_base"] == 15.0, "a working export rate sensor should build the battery value export terms, got min_base {!r}".format(watched["rate_export_min_base"]))
+
+    # The sensor comes back without its rates attribute, on an instance still holding the last cycle's stats
+    ha.dummy_items["sensor.metric_octopus_export_lost"] = {"state": "on"}
+    statuses = []
+    stale = {
+        "rate_export_min": 4.0,
+        "rate_export_max": 15.0,
+        "rate_export_average": 9.0,
+        "rate_export_max_forward": {my_predbat.minutes_now: 15.0},
+        "rate_export_min_base": 4.0,
+    }
+    _replans, watched = _run_fetch(my_predbat, args=args, save=False, statuses=statuses, patches=stale, watch=watch)
+    ha.dummy_items.pop("sensor.metric_octopus_export_lost", None)
+
+    failed = _check(failed, any("metric_octopus_export not set correctly" in status for status in statuses), "the lost export rates should be recorded as an error, got {!r}".format(statuses))
+    failed = _check(failed, bool(watched["rate_import"]), "the manual import rates should still load, got {!r}".format(watched["rate_import"]))
+    export_values = list(watched["rate_export"].values()) if watched["rate_export"] else []
+    failed = _check(failed, bool(export_values) and max(export_values) == 0, "with the rate sensor empty the fallback should build an all-zero export table, got {} minutes, max {!r}".format(len(export_values), max(export_values) if export_values else None))
+    failed = _check(
+        failed,
+        watched["rate_export_min"] == 0 and watched["rate_export_max"] == 0 and watched["rate_export_average"] == 0,
+        "the zero table should be rescanned so no stale export stats survive, got min {!r} max {!r} average {!r}".format(watched["rate_export_min"], watched["rate_export_max"], watched["rate_export_average"]),
+    )
+    forward_values = list(watched["rate_export_max_forward"].values()) if watched["rate_export_max_forward"] else []
+    failed = _check(
+        failed,
+        bool(forward_values) and max(forward_values) == 0 and watched["rate_export_min_base"] == 0,
+        "battery_value_rate()'s export terms should be rebuilt from the zero table, got max_forward max {!r} min_base {!r}".format(max(forward_values) if forward_values else None, watched["rate_export_min_base"]),
+    )
+
+    return failed
+
+
+def _test_export_rate_sources(my_predbat):
+    """
+    The export rate source selection mirrors the import one: a fixed URL, a misconfigured metric entity,
+    Energi Data Service and Strømligning entities.
+    """
+    failed = 0
+    print("*** Test: export rate source selection ***")
+    ha = my_predbat.ha_interface
+    load_args = {"load_today": "sensor.load_today_test"}
+
+    downloaded = []
+
+    def fake_download(url):
+        """Record the URL the fetch asked for and return a fixed per-minute rate dict."""
+        downloaded.append(url)
+        return {0: 5.0, 30: 6.5}
+
+    logs = []
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, rates_export_octopus_url="https://example.invalid/export"), save=False, logs=logs, patches={"download_octopus_rates": fake_download}, watch=("rate_export",))
+    failed = _check(failed, downloaded == ["https://example.invalid/export"], "the fetch should download the configured export URL, got {!r}".format(downloaded))
+    failed = _check(failed, any("Downloading export rates directly from URL" in line for line in logs), "the URL download should be logged: {!r}".format(logs[:20]))
+    failed = _check(failed, watched["rate_export"].get(0) == 5.0 and watched["rate_export"].get(30) == 6.5, "rate_export should hold the downloaded rates, got minute 0 {!r} / 30 {!r}".format(watched["rate_export"].get(0), watched["rate_export"].get(30)))
+
+    # A misconfigured metric entity: no rates can be read, and the fetch reports them as missing
+    ha.dummy_items["sensor.metric_octopus_export_broken"] = {"state": "5.0"}
+    statuses = []
+    _run_fetch(my_predbat, args=dict(load_args, metric_octopus_export="sensor.metric_octopus_export_broken"), save=False, statuses=statuses)
+    failed = _check(failed, any("metric_octopus_export not set correctly" in status for status in statuses), "a misconfigured metric_octopus_export should be recorded as an error, got {!r}".format(statuses))
+    ha.dummy_items.pop("sensor.metric_octopus_export_broken", None)
+
+    # Energi Data Service: tomorrow's rates are read from the entity's raw_tomorrow attribute
+    ha.dummy_items["sensor.edf_export"] = {"state": "on", "use_cent": True, "raw_tomorrow": [{"hour": _iso(my_predbat, days=1, hours=0), "price": 7.5}]}
+    statuses = []
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, metric_energidataservice_export="sensor.edf_export"), save=False, statuses=statuses, watch=("rate_export",))
+    failed = _check(failed, watched["rate_export"].get(24 * 60) == 7.5, "the Energi Data Service export rate should reach tomorrow's minute 0, got {!r}".format(watched["rate_export"].get(24 * 60)))
+    ha.dummy_items.pop("sensor.edf_export", None)
+
+    # ... and an entity with no rate data is reported
+    ha.dummy_items["sensor.edf_export_broken"] = {"state": "on"}
+    statuses = []
+    _run_fetch(my_predbat, args=dict(load_args, metric_energidataservice_export="sensor.edf_export_broken"), save=False, statuses=statuses)
+    failed = _check(failed, any("metric_energidataservice_export not set correctly" in status for status in statuses), "an empty Energi Data Service export entity should be recorded as an error, got {!r}".format(statuses))
+    ha.dummy_items.pop("sensor.edf_export_broken", None)
+
+    # Strømligning: today's export prices are read from the entity's prices_today attribute
+    ha.dummy_items["sensor.stromligning_export"] = {"state": "on", "prices_today": [{"price": 8.0, "start": _iso(my_predbat, hours=0), "end": _iso(my_predbat, hours=1)}]}
+    statuses = []
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, metric_stromligning_export_today="sensor.stromligning_export"), save=False, statuses=statuses, watch=("rate_export",))
+    failed = _check(failed, watched["rate_export"].get(0) == 8.0, "the Strømligning export rate should reach minute 0, got {!r}".format(watched["rate_export"].get(0)))
+
+    # ... and an entity with no price data is reported
+    ha.dummy_items["sensor.stromligning_export_broken"] = {"state": "on"}
+    statuses = []
+    _run_fetch(my_predbat, args=dict(load_args, metric_stromligning_export_today="sensor.stromligning_export_broken"), save=False, statuses=statuses)
+    failed = _check(failed, any("metric_stromligning_export sensors not set correctly" in status for status in statuses), "empty Strømligning export entities should be recorded as an error, got {!r}".format(statuses))
+    ha.dummy_items.pop("sensor.stromligning_export", None)
+    ha.dummy_items.pop("sensor.stromligning_export_broken", None)
+
+    return failed
+
+
+def _test_gas_and_carbon(my_predbat):
+    """
+    The gas rate read (metric_octopus_gas: an error when it reads nothing, a replicated rate when it works)
+    and the carbon intensity forecast read.
+    """
+    failed = 0
+    print("*** Test: gas rates and carbon intensity ***")
+    ha = my_predbat.ha_interface
+    load_args = {"load_today": "sensor.load_today_test"}
+
+    # A misconfigured gas entity: warned about and recorded as an error
+    ha.dummy_items["sensor.octopus_gas_broken"] = {"state": "7.0"}
+    statuses = []
+    logs = []
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, metric_octopus_gas="sensor.octopus_gas_broken"), save=False, logs=logs, statuses=statuses)
+    failed = _check(failed, any("metric_octopus_gas is not set correctly" in line for line in logs), "a misconfigured metric_octopus_gas should be logged as an error, got {!r}".format(logs[:20]))
+    failed = _check(failed, any("rate_import_gas not set correctly" in status for status in statuses), "a misconfigured metric_octopus_gas should be recorded as an error, got {!r}".format(statuses))
+    ha.dummy_items.pop("sensor.octopus_gas_broken", None)
+
+    # A working gas entity: the rate is read, replicated and packed
+    ha.dummy_items["sensor.octopus_gas"] = {"state": "7.0", "rates": [{"value_inc_vat": 7.0, "valid_from": _iso(my_predbat, hours=0), "valid_to": _iso(my_predbat, hours=1)}]}
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, metric_octopus_gas="sensor.octopus_gas"), save=False, watch=("rate_gas",))
+    failed = _check(failed, watched["rate_gas"] and watched["rate_gas"].get(0) == 7.0, "the gas rate should reach minute 0, got {!r}".format(watched["rate_gas"].get(0) if watched["rate_gas"] else None))
+    ha.dummy_items.pop("sensor.octopus_gas", None)
+
+    # Gas no longer configured (e.g. the Octopus gas agreement ended, GH#6493): the old rates are dropped, not kept
+    stale_gas = {"rate_gas": {0: 9.9, 30: 9.9}, "rate_gas_min": 9.9, "rate_gas_max": 9.9, "rate_gas_average": 9.9}
+    _replans, watched = _run_fetch(my_predbat, args=load_args, save=False, patches=stale_gas, watch=("rate_gas", "rate_gas_max", "rate_gas_average"))
+    failed = _check(failed, watched["rate_gas"] == {}, "gas rates should be cleared once gas is no longer configured, got {!r}".format(watched["rate_gas"]))
+    failed = _check(failed, watched["rate_gas_max"] == 0 and watched["rate_gas_average"] == 0, "gas rate stats should be cleared, got max {!r} average {!r}".format(watched["rate_gas_max"], watched["rate_gas_average"]))
+
+    # Carbon intensity: with carbon enabled and the entity configured, the forecast is read
+    ha.dummy_items["sensor.carbon_forecast"] = {"state": "on", "forecast": [{"intensity": 150.0, "from": _iso(my_predbat, hours=12), "to": _iso(my_predbat, hours=13)}, {"intensity": 250.0, "from": _iso(my_predbat, hours=13), "to": _iso(my_predbat, hours=14)}]}
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, carbon_intensity="sensor.carbon_forecast"), save=False, patches={"carbon_enable": True, "carbon_forecast_ready": False}, watch=("carbon_intensity", "carbon_forecast_ready"))
+    failed = _check(failed, watched["carbon_intensity"] and watched["carbon_intensity"].get(0) == 150.0, "the carbon forecast should reach minute 0, got {!r}".format(watched["carbon_intensity"].get(0) if watched["carbon_intensity"] else None))
+    failed = _check(failed, watched["carbon_forecast_ready"] is True, "a completed fetch with a carbon forecast should mark it ready, got {!r}".format(watched["carbon_forecast_ready"]))
+    ha.dummy_items.pop("sensor.carbon_forecast", None)
+
+    # With no forecast (e.g. the Carbon Intensity API is down) the completed fetch clears the ready flag, so the Overview warns
+    _replans, watched = _run_fetch(my_predbat, args=dict(load_args, carbon_intensity="sensor.carbon_forecast"), save=False, patches={"carbon_enable": True, "carbon_forecast_ready": True}, watch=("carbon_forecast_ready",))
+    failed = _check(failed, watched["carbon_forecast_ready"] is False, "a completed fetch without a carbon forecast should clear the ready flag, got {!r}".format(watched["carbon_forecast_ready"]))
+
+    return failed
+
+
+def _test_load_bands(my_predbat):
+    """
+    The load source bands: the missing import/export/PV today warnings, the load ML forecast-only mode, and
+    the GE Cloud Data load_power gap fill.
+    """
+    failed = 0
+    print("*** Test: load source bands ***")
+
+    # No import_today/export_today/pv_today configured: each is warned about
+    logs = []
+    _run_fetch(my_predbat, args={"load_today": "sensor.load_today_test"}, save=False, logs=logs)
+    failed = _check(failed, any("you will have no previous import data" in line for line in logs), "the missing import_today warning should be logged: {!r}".format(logs[:20]))
+    failed = _check(failed, any("you will have no previous export data" in line for line in logs), "the missing export_today warning should be logged: {!r}".format(logs[:20]))
+    failed = _check(failed, any("you will have no previous PV data" in line for line in logs), "the missing pv_today warning should be logged: {!r}".format(logs[:20]))
+
+    # With load_today history and load_forecast_only off (the fixture's apps.yaml pins it on, which is what
+    # suppresses the band) the modal filter runs over the historical days and reports what it used
+    history = {"sensor.load_today_test": _cumulative_history(my_predbat, lambda count: count / 60.0)}
+    logs = []
+    _run_fetch(my_predbat, args={"load_today": "sensor.load_today_test"}, save=False, logs=logs, patches={"load_forecast_only": False}, history=history)
+    failed = _check(failed, any("Historical days now" in line for line in logs), "load_today history should reach the historical-days modal filter, got {!r}".format(logs[:20]))
+
+    # Load ML: with a forecast to use, the fetch goes forecast-only
+    _replans, watched = _run_fetch(my_predbat, args={"load_today": "sensor.load_today_test", "load_ml_enable": True, "load_ml_source": True}, save=False, patches={"fetch_ml_load_forecast": lambda *a, **k: {my_predbat.minutes_now: 0.25}, "load_forecast_only": False}, watch=("load_forecast_only",))
+    failed = _check(failed, watched["load_forecast_only"] is True, "a non-empty load ML forecast should make the fetch forecast-only, got {!r}".format(watched["load_forecast_only"]))
+
+    # ... and without one, the fetch stays off forecast-only
+    _replans, watched = _run_fetch(my_predbat, args={"load_today": "sensor.load_today_test", "load_ml_enable": True, "load_ml_source": True}, save=False, patches={"fetch_ml_load_forecast": lambda *a, **k: {}, "load_forecast_only": False}, watch=("load_forecast_only",))
+    failed = _check(failed, watched["load_forecast_only"] is False, "an empty load ML forecast should not make the fetch forecast-only, got {!r}".format(watched["load_forecast_only"]))
+
+    # GE Cloud Data with a load_power sensor: the power data fills the load gaps
+    from tests.test_ge_cloud import _cloud_data, _direct_devices
+
+    ge_cloud_data = _cloud_data(_direct_devices("battery001"))
+    logs = []
+    power_history = {"sensor.load_power_test": [{"state": float(count), "last_updated": (my_predbat.midnight_utc + timedelta(minutes=count)).isoformat(), "attributes": {"unit_of_measurement": "W"}} for count in range(0, 24 * 60, 5)]}
+    _run_fetch(my_predbat, args={"ge_cloud_data": True, "load_power": "sensor.load_power_test"}, save=False, logs=logs, patches={"components": _Components(gecloud_data=ge_cloud_data)}, history=power_history)
+    failed = _check(failed, any("Using load_power data to fill gaps in load_today data" in line for line in logs), "the GE Cloud load_power fill should be logged: {!r}".format(logs[:20]))
+    failed = _check(failed, not any("No power data provided to fill_load_from_power" in line for line in logs), "the load_power history should reach fill_load_from_power: {!r}".format(logs[:20]))
+
+    return failed
+
+
+def _test_tail_bands(my_predbat):
+    """
+    The change-detection tail: the Octopus surplus change forces a replan on the cycle it appears and not on
+    the one after, the held dispatch update asks for a replan, and with no load minutes at all the in-day
+    adjustment falls back to 1.0.
+    """
+    failed = 0
+    print("*** Test: change-detection tail bands ***")
+
+    # Pre-set the watched attributes to values no band would produce, so the assertions below can only
+    # pass if the band itself ran
+    patches = {"octopus_surplus_minutes": lambda: {750, 780}, "octopus_held_update": lambda: True, "update_pending": False, "load_inday_adjustment": -1.0}
+    logs = []
+    replans, watched = _run_fetch(my_predbat, args={"load_today": "sensor.load_today_test", "rates_import": [{"start": "00:00", "end": "23:59", "rate": 15.0}]}, save=True, logs=logs, patches=patches, runs=2, watch=("update_pending", "load_inday_adjustment", "octopus_surplus"))
+
+    failed = _check(failed, replans[0] is True and replans[1] is False, "a changed Octopus surplus should force a replan once, not twice, got {!r}".format(replans))
+    failed = _check(failed, sum("dispatch minutes no car needs changed to" in line for line in logs) == 1, "the surplus change should be logged exactly once: {!r}".format(logs))
+    failed = _check(failed, watched["update_pending"] is True, "the held dispatch update should set update_pending, got {!r}".format(watched["update_pending"]))
+    failed = _check(failed, watched["load_inday_adjustment"] == 1.0, "with no load minutes the in-day adjustment should fall back to 1.0, got {!r}".format(watched["load_inday_adjustment"]))
+
     return failed
