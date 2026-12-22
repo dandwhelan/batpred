@@ -46,6 +46,7 @@ aspectmode
 aspectratio
 astimezone
 asyncio
+atexit
 atfork
 atleast
 authoriser
@@ -119,6 +120,7 @@ CHECKCODE
 chg
 Chrg
 citem
+cloudflared
 cloudfront
 cmax
 cmin
@@ -134,6 +136,7 @@ colorbar
 colorscale
 compareform
 compresslevel
+computus
 configform
 connack
 Consolas
@@ -145,6 +148,7 @@ corruptplans
 cprofile
 cpuset
 CREAT
+creatingwake
 creds
 crosscharge
 ctrdis
@@ -187,6 +191,7 @@ denorm
 derate
 derated
 derating
+describedby
 dess
 desync
 desynced
@@ -331,6 +336,7 @@ getaffinity
 getall
 getattr
 getframe
+getitem
 getmembers
 getpid
 getrusage
@@ -346,6 +352,7 @@ gndean
 gnueabihf
 GOELEC
 goldens
+gpgsign
 gridcharge
 gridcode
 gridcolor
@@ -402,6 +409,7 @@ idetails
 idxs
 IEND
 iess
+iface
 iflux
 IHDR
 IIBBBBB
@@ -410,6 +418,7 @@ importtime
 inday
 Indevolt
 indra
+indrav2h
 initfail
 inteless
 INTELLI
@@ -462,6 +471,7 @@ ladybugdb
 Lanmate
 larr
 lastrowid
+lgladdy
 libbi
 libc
 libfaketime
@@ -499,6 +509,7 @@ maxrss
 maxsoc
 mbat
 mbuhansen
+mdat
 mdi
 mdlrc
 measurand
@@ -585,6 +596,7 @@ nordpool
 noreferrer
 nosc
 nosuchrun
+NOSYSTEM
 NOTADB
 notgithub
 notsn
@@ -727,6 +739,7 @@ renderable
 replayer
 repr
 representable
+representer
 resetmidnight
 resultid
 resultmid
@@ -748,6 +761,7 @@ saverestore
 savez
 scalarstring
 scalings
+sched
 searr
 securetoken
 Segoe
@@ -783,6 +797,7 @@ slugified
 slugifies
 slugify
 slugifying
+smarch
 smartflex
 snakeviz
 snprintf
@@ -847,6 +862,7 @@ TCWORLD
 tdata
 tdiff
 temperation
+templow
 Teslemetry
 testname
 thirdparty
@@ -917,6 +933,7 @@ unnormalised
 unparseable
 unpickled
 unpickles
+unpriced
 unpushed
 unreachability
 unredacted

@@ -18,7 +18,7 @@ from tests.test_infra import reset_rates
 
 def pin_test_clock(my_predbat):
     """
-    Pin the clock to noon UTC today, returning the previous (now_utc, midnight_utc, minutes_now).
+    Pin the clock to noon UTC today, returning the previous (now_utc, midnight_utc, minutes_now, now_utc_real).
 
     midnight_utc has to be pinned alongside now_utc: update_time() derives it from
     datetime.now(Europe/London), so between 23:00 and 00:00 UTC under BST it lands on the
@@ -279,7 +279,10 @@ def run_multi_car_iog_load_slots_test(testname, my_predbat):
     my_predbat.car_charging_now_reading = lambda car_n: False
     now_ts = my_predbat.now_utc_real.timestamp()
     my_predbat.octopus_cap_runs = [[now_ts - 24 * 60 * 60, now_ts]]
-    my_predbat.octopus_cap_last = (now_ts, True)
+    # No previous reading: fetch_sensor_data_cars() records one at the real wall clock, and a previous reading at the
+    # pinned noon would bridge to it - pulling the stretch's end back to the real time in the first minute after
+    # midnight UTC, so minute 0 would no longer be idle. With none, the record starts a new stretch instead
+    my_predbat.octopus_cap_last = None
 
     # This is the real function that contained the bug - call it directly.
     # Before the fix, car_charging_soc was initialized AFTER the IOG loop, so
@@ -802,6 +805,7 @@ def run_iog_model_limit_fetch_test(testname, my_predbat):
         "now_utc",
         "midnight_utc",
         "minutes_now",
+        "now_utc_real",
     ]
     saved = {attr: copy.deepcopy(getattr(my_predbat, attr)) for attr in snapshot_attrs if hasattr(my_predbat, attr)}
     arg_keys = ["car_charging_loss", "car_charging_soc", "car_charging_limit", "octopus_intelligent_slot"]
