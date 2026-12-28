@@ -187,7 +187,7 @@ Any behavioural change to `prediction.py`'s hot loop must still be mirrored in `
 
 ## Fork-Specific Notes
 
-This repository is a personal fork of `springfall2008/batpred` (currently based on upstream v10.0.6 plus main up to dd5e38c). The fork is kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream as PRs. Fork changes on top of upstream:
+This repository is a personal fork of `springfall2008/batpred` (currently based on upstream v10.2.0). The fork is kept deliberately slim: anything upstream also does is taken from upstream, and fork fixes are offered upstream as PRs. Fork changes on top of upstream:
 
 - **Database fixes** (`db_engine.py`, `db_manager.py`, `ha.py`) - history for entities with no state change in the window, `db_primary` records only entities Predbat tracks, prune cut-off format, `db_days_daily` retention, nightly prune + conditional VACUUM, corruption retry/quarantine only on positive evidence, runtime connection recovery, incremental vacuum in small steps. Offered upstream as springfall2008/batpred#6675 (branch `upstream-pr/database-fixes`), with the incremental vacuum stacked on it (`feat/db-incremental-vacuum`). `remove_entity_db()`/`remove_state()` belong to the Octopus feature below, not to that PR.
 - **Octopus Intelligent** (`octopus.py`) - completed dispatches stay priced after a device is suspended or Predbat restarts, follow the plugged-in car, remove a deregistered device's entities, record refused saving-session joins, configurable API refresh intervals (`octopus_api_*_refresh_minutes`), dispatch status banner on the classic Plan page.
@@ -199,7 +199,7 @@ This repository is a personal fork of `springfall2008/batpred` (currently based 
 - **Strømligning mixed-feed fix** (`stromligning.py`) - one bad timestamp no longer loses the whole feed.
 - **Fork release pipeline** - see below.
 
-The fork's custom web dashboard (`/dash_entities`, redesigned power flow) was retired in v720.0.0 in favour of upstream's new web interface (`/ui/`, opt-in). The fork's GivTCP export-target handling was dropped at the same time. The fork's web features above appear on the classic pages (still the default), not in the new interface.
+The fork's custom web dashboard (`/dash_entities`, redesigned power flow) was retired in v720.0.0 in favour of upstream's Modern UI (`/ui/`, now the default in v10.2.0). The fork's GivTCP export-target handling was dropped at the same time. The fork's web features above appear on the classic pages, not in the Modern UI.
 
 ### Release Process (fork)
 
@@ -212,7 +212,7 @@ Installations tracking this fork self-update from these releases via Predbat's b
 
 ### Merging from upstream
 
-When merging `upstream/main`, preserve the fork changes listed above and the fork release workflow. Take upstream's side for the kernel files, `web.py`'s layout (re-apply only the plan archive, dispatch banner and compare-yesterday hooks), `givtcp_rest.py` and CI workflows. Drop a fork change once upstream merges its equivalent. The debug dump loader (#6676) and the multi_car_iog clock fix (#6674) were dropped this way in v721.0.0.
+When merging `upstream/main`, preserve the fork changes listed above and the fork release workflow. Take upstream's side for the kernel files, `web.py`'s layout (re-apply only the plan archive, dispatch banner and compare-yesterday hooks), `givtcp_rest.py` and CI workflows. Drop a fork change once upstream merges its equivalent. The debug dump loader (#6676) and the multi_car_iog clock fix (#6674) were dropped this way in v721.0.0, and the withdrawn IOG dispatch replan fix (#6920) in v722.0.0.
 
 Where both sides add a test module of the same name, keep upstream's under that name and rename the fork's (`test_fetch_sensor_cycle.py`, `test_record_length_sessions.py`).
 

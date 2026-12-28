@@ -828,9 +828,10 @@ class Plan:
         outside the fixed off-peak window, where a dispatch never changes the rate. Only a withdrawal the
         incumbent charges in counts, so a dispatch that is merely re-planned elsewhere does not cost the plan
         its hysteresis. The minutes count from midnight, so last cycle's are moved onto this cycle's midnight
-        first. With save False (compare.py) nothing is compared and the state is not advanced.
+        first. With save False (compare.py), or on a cycle whose import rates did not load (so no minute is marked
+        at all), nothing is compared and the state is not advanced.
         """
-        if not save:
+        if not save or not self.rate_import:
             return False
         current = {minute for minute, marked in (self.io_adjusted or {}).items() if marked}
         previous = self.io_dispatch_minutes_prev
@@ -2818,6 +2819,7 @@ class Plan:
             self.minutes_now,
             forward=False,
             scale_today=self.load_inday_adjustment,
+            scale_today_carry=self.load_inday_carry,
             scale_fixed=self.load_scaling,
             type_load=True,
             load_forecast=self.load_forecast,
@@ -2831,6 +2833,7 @@ class Plan:
             self.minutes_now,
             forward=False,
             scale_today=self.load_inday_adjustment,
+            scale_today_carry=self.load_inday_carry,
             scale_fixed=load_scaling10,
             type_load=True,
             load_forecast=self.load_forecast,
@@ -2852,6 +2855,7 @@ class Plan:
             self.minutes_now,
             forward=False,
             scale_today=self.load_inday_adjustment,
+            scale_today_carry=self.load_inday_carry,
             scale_fixed=load_scaling90,
             type_load=True,
             load_forecast=self.load_forecast,
@@ -2962,7 +2966,7 @@ class Plan:
             self.update_target_values()
 
             # Remove charge windows that overlap with export windows
-            self.charge_limit_best, self.charge_window_best = remove_intersecting_windows(self.charge_limit_best, self.charge_window_best, self.export_limits_best, self.export_window_best)
+            self.charge_limit_best, self.charge_window_best = remove_intersecting_windows(self.charge_limit_best, self.charge_window_best, self.export_limits_best, self.export_window_best, self.export_charge_slot_minutes())
 
             # Snapshot the plan as optimised, before clipping adjusts the percentages for execution
             preclip_new = (self.charge_limit_best.copy(), clone_windows(self.charge_window_best), clone_windows(self.export_window_best), self.export_limits_best.copy())
@@ -3062,6 +3066,9 @@ class Plan:
                 # clip and prune decisions, while its pre-clip snapshot can tie with the new plan's - so comparing
                 # would keep the old decisions in force. Always replace it.
                 self.log("Previous plan was made by Predbat {}, now running {} - using new plan".format(self.plan_made_by_version or "(unknown version)", self.running_version))
+            elif charge_window_best_prev is not None and not debug_mode and self.exports_in_blocked_slot(export_window_best_prev, export_limits_best_prev):
+                # The new plan was built without these slots, so keeping the old one would export where it is now blocked (#3325)
+                self.log("Previous plan exports where import is cheaper than export after losses - using new plan")
             elif charge_window_best_prev is not None and not debug_mode:
                 # Score the plans as optimised rather than as clipped - see plan_scoring_pair()
                 score_new, score_prev = self.plan_scoring_pair(
@@ -4489,6 +4496,27 @@ class Plan:
                 },
             )
 
+    def charge_hedges_in_window(self, window_n, limit, off_value, start_minute, end_minute):
+        """
+        True when charge slot window_n, set to limit, really charges the battery in the pv10 or pv90 scenario.
+
+        The SoC must rise across the window (start_minute to end_minute from now) and end higher than it does
+        with the slot at off_value. A slot that only holds the battery, or slows its discharge, does not count.
+        Leaves the slot at off_value.
+        """
+        charge_eps = 0.01
+        scenarios = [PV_SCENARIO_PV10] + ([PV_SCENARIO_PV90] if self.pv_metric90_weight > 0 else [])
+        for scenario in scenarios:
+            soc = []
+            for value in (limit, off_value):
+                self.charge_limit_best[window_n] = value
+                self.run_prediction(self.charge_limit_best, self.charge_window_best, self.export_window_best, self.export_limits_best, scenario, end_record=self.end_record)
+                soc.append((self.predict_soc.get(start_minute, 0), self.predict_soc.get(end_minute, 0)))
+            (soc_start, soc_with), (_, soc_without) = soc
+            if min(soc_with - soc_start, soc_with - soc_without) > charge_eps:
+                return True
+        return False
+
     def prune_dead_plan_slots(self):
         """Model-based clipping: remove plan slots that do nothing in the central forecast.
 
@@ -4500,7 +4528,8 @@ class Plan:
         A removal that leaves the nominal metric unchanged (within eps), from a slot that does not do
         its own job in its own window (see below), means the slot is dead in the central forecast -
         phantom exports, dead freezes, charges that never charge, a charge to 50% while nominal sits at
-        55%, a hold that only limits discharge - and it is dropped on that alone, whatever the pv10/pv90
+        55%, a hold that only limits discharge - and it is dropped on that alone (except a charge in the
+        current slot that charges in pv10/pv90, see below), whatever the pv10/pv90
         branches say (the #4453 phantoms only looked valuable through a pv10 modelling quirk). If the
         battery really is lower than nominal when such a slot comes round, the replan then puts it back.
 
@@ -4518,12 +4547,17 @@ class Plan:
         replan when the slot comes round sees the same battery as now, so it would not put the slot
         back either.
 
+        So is a charge in the current slot that really charges the battery in pv10 or pv90. Solar that already fills the battery makes it look dead, and on
+        a dull day no later replan puts it back, as each sees the same sunny forecast - so the slot being
+        executed is the last chance to hedge. One that only holds the battery there is still dead. Future ones are still dropped, which keeps the plan free of
+        charges that do nothing; each gets its own chance when it comes round.
+
         Runs after the pre-clip scoring snapshot (see calculate_plan), so plan selection still
         compares plans as optimised (#4403). Manual windows are preserved. Later removals are
         compared against the running baseline, so an earlier accepted removal cannot make a later
         one look free.
 
-        A window covering the current minute is trialled like any other - it is the slot being
+        A window covering the current minute is still trialled - it is the slot being
         executed right now, so a dead one left in place is precisely the spurious command that
         reaches the inverter. This does not reopen #4402: that regression came from writing back a
         window change scored on optimise_export's adjusted metric (commitment bonus and tie-break
@@ -4579,9 +4613,12 @@ class Plan:
                     else:
                         moves_soc = (soc_start - soc_with) > soc_eps and (soc_without - soc_with) > soc_eps
 
-                if trial < baseline - eps or moves_soc:
-                    # The slot changes the nominal outcome, so it is a trade-off rather than dead -
-                    # only drop it if the blended plan does not pay for it
+                trade_off = trial < baseline - eps or moves_soc
+                if not trade_off and typ == "charge" and window["start"] <= self.minutes_now:
+                    trade_off = self.charge_hedges_in_window(window_n, limit, off_value, window_start_minute, window_end_minute)
+                if trade_off:
+                    # The slot changes the nominal outcome, or is the last chance to hedge, so it is a
+                    # trade-off rather than dead - only drop it if the blended plan does not pay for it
                     blended_trial = self.run_prediction_metric(self.charge_limit_best, self.charge_window_best, self.export_window_best, self.export_limits_best, end_record=self.end_record)[0]
                     if blended_baseline is None:
                         limits[window_n] = limit
@@ -4970,7 +5007,7 @@ class Plan:
         if debug_mode:
             orig_charge_limit_best = self.charge_limit_best.copy()
             orig_charge_window_best = clone_windows(self.charge_window_best)
-            self.charge_limit_best, self.charge_window_best = remove_intersecting_windows(self.charge_limit_best, self.charge_window_best, self.export_limits_best, self.export_window_best)
+            self.charge_limit_best, self.charge_window_best = remove_intersecting_windows(self.charge_limit_best, self.charge_window_best, self.export_limits_best, self.export_window_best, self.export_charge_slot_minutes())
 
             (
                 cost10,
@@ -5300,10 +5337,11 @@ class Plan:
                             window_end_target = self.export_window_best[window_n_target]["end"]
                             is_combined = False
                             if export_mode_of(export_limit_target) == EXPORT_MODE_TARGET and (window_length_target + window_length) <= orig_length_target:
-                                # Full combine
+                                # Full combine - the merged window does the work of both, so it needs the
+                                # deeper target. A shallower one stops it short of what they exported (#6633)
                                 limit_new = pack_export_limit(EXPORT_MODE_IDLE)
                                 start_new = window_start_orig
-                                limit_target_new = export_limit
+                                limit_target_new = min(export_limit, export_limit_target, key=export_limit_sort_key)
                                 start_target_new = window_end_target - (window_length + window_length_target)
                                 is_combined = True
                             elif export_mode_of(export_limit_target) == EXPORT_MODE_TARGET and window_length_target < orig_length_target:
@@ -5522,6 +5560,17 @@ class Plan:
                         break
 
             self.log("Swap charge optimisation finished metric {}{}, cost {}{}".format(dp2(selected_metric), curr, dp2(selected_cost), curr))
+
+    def export_charge_slot_minutes(self):
+        """
+        The plan slot length that active exports clip charge windows out to, or 0 for no widening.
+
+        With calculate_export_oncharge off a plan slot never both charges and exports (#6553), so each active
+        export clips charges back to whole slots - see remove_intersecting_windows and the kernel's
+        build_export_active. With it on, a slot may hold both and exports clip only what they cover.
+        """
+        # int: plan_interval_minutes comes from apps.yaml as written, and the kernel context holds an int32
+        return 0 if self.calculate_export_oncharge else int(self.plan_interval_minutes)
 
     def allow_this_charge_window(self, charge_window_n):
         """
@@ -6489,6 +6538,7 @@ class Plan:
             predict_state = pred.predict_state
             predict_battery_cycle = pred.predict_battery_cycle
             predict_pv_power = pred.predict_pv_power
+            predict_pv_power_after_clipping = pred.predict_pv_power_after_clipping
             predict_grid_power = pred.predict_grid_power
             predict_load_power = pred.predict_load_power
             final_export_kwh = pred.final_export_kwh
@@ -6848,6 +6898,19 @@ class Plan:
                         "unit_of_measurement": "kW",
                         "device_class": "power",
                         "icon": "mdi:battery",
+                    },
+                )
+                self.dashboard_item(
+                    self.prefix + ".pv_power_after_clipping_best",
+                    state=dp3(self.pv_power / 1000.0),
+                    attributes={
+                        "results": self.filtered_times(predict_pv_power_after_clipping),
+                        "today": self.filtered_today(predict_pv_power_after_clipping),
+                        "friendly_name": "Predicted PV Power After Clipping Best",
+                        "state_class": "measurement",
+                        "unit_of_measurement": "kW",
+                        "device_class": "power",
+                        "icon": "mdi:solar-power",
                     },
                 )
                 self.dashboard_item(
@@ -7609,6 +7672,24 @@ class Plan:
         if total_kwh > 0.0001:
             return dp2(total_cost / total_kwh)
         return None
+
+    def exports_in_blocked_slot(self, export_windows, export_limits):
+        """
+        Whether a previous plan must be replaced because an export it plans, from now on, falls in a minute
+        set_export_block_cheap_import blocked (export_blocked_minutes, from export_rates_without_cheap_import()).
+        An idle window plans nothing. Only when Predbat plans the export windows itself: otherwise the plan
+        starts from the inverter's own export windows, which the switch does not filter, so a new plan would
+        hold the same export and replacing the old one on every cycle would only defeat metric_min_improvement_plan.
+        """
+        if not self.export_blocked_minutes or not (self.calculate_best_export and self.set_export_window):
+            return False
+        for window, limit in zip(export_windows, export_limits):
+            if export_mode_of(limit) == EXPORT_MODE_IDLE:
+                continue
+            for minute in range(max(window["start"], self.minutes_now), window["end"]):
+                if minute in self.export_blocked_minutes:
+                    return True
+        return False
 
     def export_freeze_over_car(self, window_start, window_end):
         """

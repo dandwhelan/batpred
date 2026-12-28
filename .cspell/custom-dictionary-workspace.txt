@@ -20,6 +20,7 @@ Alertfeed
 allclose
 allinone
 alphaess
+alphaesscloud
 am2
 anker
 ANMF
@@ -223,6 +224,7 @@ dwindow
 Dykstra
 Dykstra's
 eauth
+EBUSY
 echargingpile
 ECONNRESET
 ecosmart
@@ -266,6 +268,7 @@ entrypoint
 eonnext
 epod
 epvtoday
+EROFS
 errno
 errorcode
 esac
@@ -375,7 +378,9 @@ hainterface
 halfhourly
 haléř
 hanchu
+hanchucloud
 hanchuess
+Hanchus
 hanres
 HAOS
 harvi
@@ -510,6 +515,7 @@ maxsoc
 mbat
 mbuhansen
 mdat
+mdata
 mdi
 mdlrc
 measurand

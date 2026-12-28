@@ -253,6 +253,7 @@ def run_test_web_if(my_predbat):
             ("POST", "/inverter_refresh"),
             ("GET", "/api/state"),
             ("GET", "/api/ping"),
+            ("GET", "/api/apps"),
             ("GET", "/api/apps_schema"),
             ("GET", "/api/apps_yaml"),
             ("POST", "/api/apps_yaml"),
@@ -348,10 +349,14 @@ def run_test_web_if(my_predbat):
             # Upstream's modern web interface and its JSON APIs (v10.0.0 on). Upstream's own sweep does not
             # request them either; left out here rather than guessed at. /api/restart would restart the
             # test's own server, and the {variant}/{filename} routes need a real path segment.
+            ("GET", "/api/annual"),
+            ("GET", "/api/annual_results"),
+            ("GET", "/api/annual_runs"),
             ("GET", "/api/chart_data"),
             ("GET", "/api/compare"),
             ("GET", "/api/components/discovery"),
             ("GET", "/api/discovery"),
+            ("GET", "/api/entity_history"),
             ("GET", "/api/house"),
             ("GET", "/api/house/image/{variant}"),
             ("GET", "/api/plugin_page"),
@@ -363,9 +368,12 @@ def run_test_web_if(my_predbat):
             ("GET", "/ui/"),
             ("GET", "/ui/plugin"),
             ("GET", "/ui/{filename:predbat_ui[^/]*}"),
+            ("POST", "/api/annual"),
             ("POST", "/api/dashboard_control"),
+            ("POST", "/api/entity"),
             ("POST", "/api/restart"),
             ("POST", "/api/theme"),
+            ("POST", "/apps_display"),
         }
         listed = set(all_endpoints)
         unlisted = registered - listed - sweep_exempt
