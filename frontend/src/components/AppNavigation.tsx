@@ -35,6 +35,7 @@ import {
   faSitemap,
   faServer,
   faSliders,
+  faSolarPanel,
   faTriangleExclamation,
   faXmark,
   faCircleHalfStroke,
@@ -124,6 +125,11 @@ const navigationGroups: NavigationGroup[] = [
         label: 'Charts',
         href: './charts',
         icon: faChartLine
+      },
+      {
+        label: 'Solar Forecast',
+        href: './solar',
+        icon: faSolarPanel
       },
       {
         label: 'Entities',
